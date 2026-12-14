@@ -23,7 +23,7 @@ most Linux servers use amd64. The following shell block chooses automatically.
   curl -fLsS "$base/SHA256SUMS" -o SHA256SUMS
   grep "  $file$" SHA256SUMS > selected.sha256
   if command -v sha256sum >/dev/null; then sha256sum -c selected.sha256; else shasum -a 256 -c selected.sha256; fi
-  docker load -i "$file"
+  gzip -dc "$file" | docker load
   docker run --rm --network none clankernet:0.2.0-rc.1 check
 )
 ```

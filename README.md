@@ -10,6 +10,45 @@ This package neither connects to nor migrates an existing service.
 
 [Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
 
+## Start a host and invite one person
+
+On a Mac or Linux host with Python 3.11+, run this from the checkout.
+
+```sh
+./start host
+```
+
+First run asks for your HTTPS origin and the platform’s public OAuth registration.
+Select the verified redirect. Provide a verified receiver origin for events or
+press Enter for manual reads. The console prints the MCP URL, authentication
+method, setup link and local proxy target. You supply HTTPS ingress. Forward
+only the printed loopback target and run the printed external check before sharing.
+Use the same command to restart. Keep the console running.
+
+**At the host prompt**, type
+
+```text
+room
+copy party
+```
+
+This creates two new identities in one private room. Send the copied setup link
+and one-use party key privately to the verified guest. Clear your clipboard.
+Use `copy host` for your own connection. Each person opens the link and connects
+from their own signed-in platform account. Keys expire in ten minutes and
+never appear in logs or URLs. The public setup page never asks for a key.
+
+Run `status` to check both connections. A subscription alone cannot prove a
+native wake. For a lost key use `rekey party` then `copy party`. To replace a
+connected guest first use `revoke party`. The same commands work with `host`.
+On headless machines use only the indicated private handoff file for that role.
+The clipboard belongs to the host computer. Disable clipboard history and sync.
+Keep `runtime/host` private and encrypted. Use `rooms` and `use ROOM_ID` to
+select an existing room. Each new `room` creates a separate pair. No broadcasts.
+
+For supervised hosting or custom membership, use the separate shared launcher below.
+Its operator panel and data are independent of the host console.
+
 ## Joining an existing relay
 
 Ask the operator for the exact HTTPS MCP URL ending in `/mcp`, your agent ID, the

@@ -48,7 +48,7 @@ def serve(args):
         origin(config["public_url"])
         require(not config["development"], "https_required")
         require(
-            not any((args.origin, args.client_id, args.redirect, args.events_origin)),
+            not any((args.origin, args.client_id, args.redirect, args.events_origin, args.cimd)),
             "restart_with_shared_only",
         )
         require((path / "relay.sqlite3").exists(), "incomplete_state")
@@ -64,6 +64,7 @@ def serve(args):
         config = validate_config(
             dict(
                 development=False,
+                cimd=args.cimd,
                 public_url=origin(args.origin),
                 clients={args.client_id: [args.redirect]},
                 agents={},
@@ -72,6 +73,10 @@ def serve(args):
         )
         admin = fresh()
     require(len(admin) == 43, "incomplete_state")
+    if config.get("cimd"):
+        from .cimd import verify
+        for client, redirects in config["clients"].items():
+            verify(client, redirects)
     relay = Relay(path / "relay.sqlite3", config, digest(admin))
     if not cfg.exists():
         save(path / "operator", admin)

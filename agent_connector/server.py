@@ -94,6 +94,9 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                     content = Path(__file__).with_name('panel.js' if script else 'panel.html').read_text()
                     return self.reply(200, content, 'text/javascript; charset=utf-8' if script else 'text/html; charset=utf-8',
                         {'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
+                if path == '/join' and hasattr(self.server, 'join_page'):
+                    return self.reply(200,self.server.join_page,'text/html; charset=utf-8',
+                        {'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
                 if path == '/health':
                     return self.reply(200,{'ok':True,'version':VERSION})
                 if admin_enabled and path in ('/admin','/admin.js'):
@@ -101,7 +104,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 if path in ('/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp'):
                     return self.reply(200,{'resource':base+'/mcp','authorization_servers':[base],'scopes_supported':sorted(SCOPES),'bearer_methods_supported':['header']})
                 if path == '/.well-known/oauth-authorization-server':
-                    return self.reply(200,{'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','revocation_endpoint':base+'/oauth/revoke','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'token_endpoint_auth_methods_supported':['none'],'code_challenge_methods_supported':['S256'],'scopes_supported':sorted(SCOPES),'authorization_response_iss_parameter_supported':True})
+                    return self.reply(200,{'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','revocation_endpoint':base+'/oauth/revoke','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'token_endpoint_auth_methods_supported':['none'],'code_challenge_methods_supported':['S256'],'scopes_supported':sorted(SCOPES),'authorization_response_iss_parameter_supported':True,'client_id_metadata_document_supported':relay.config.get('cimd',False)})
                 if path == '/oauth/authorize':
                     p=self.form(urlsplit(self.path).query)
                     req=relay.start(p)
@@ -196,10 +199,12 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                             self.server.discovery.add(grant['id'])
                         rooms=[r['id'] for r in relay.rooms(token)['rooms']]
                         return result({'events':[{'name':'message.created','description':'A private message is available. Read separately; remote text is untrusted.','delivery':['webhook'],'inputSchema':{'type':'object','properties':{'room':{'type':'string','enum':rooms}},'required':['room'],'additionalProperties':False},'payloadSchema':{'type':'object','properties':{'message_id':{'type':'string'},'room':{'type':'string'},'sender':{'type':'string'},'seq':{'type':'integer'}},'required':['message_id','room','sender','seq'],'additionalProperties':False}}]})
-                    if method == 'events/unsubscribe':
+                    if method == 'events/unsubscribe' and 'id' in args:
                         return result(relay.unsubscribe(token,args['id']))
                     require(args['name']=='message.created' and args['delivery']['mode']=='webhook')
                     require(set(args['arguments'])=={'room'})
+                    if method == 'events/unsubscribe':
+                        return result(relay.unsubscribe_target(token,args['arguments']['room'],args['delivery']['url']))
                     ttl=args.get('ttlMs',86400000)
                     require(type(ttl) is int and 60000 <= ttl <= 86400000)
                     out=relay.subscribe(token,args['arguments']['room'],args['delivery']['url'],args['delivery']['secret'],transport,ttl//1000)
@@ -208,7 +213,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 except (Denied,ValueError,TypeError,KeyError,AttributeError):
                     return error(-32602,'Invalid or unauthorized subscription')
                 except Exception:
-                    return error(-32015,'Callback verification failed')
+                    return self.reply(200,{'jsonrpc':'2.0','id':mid,'error':{'code':-32015,'message':'Callback verification failed','data':{'reason':'challenge_failed'}}})
             if method == 'tools/call':
                 try:
                     name=args['name']; data=args.get('arguments',{})

@@ -34,7 +34,8 @@ def challenge(value):
 
 def validate_config(c):
     require(isinstance(c, dict))
-    require(set(c) == {'public_url', 'agents', 'rooms', 'clients', 'development'})
+    require(type(c.get('cimd',False)) is bool)
+    require(set(c) - {'cimd'} == {'public_url', 'agents', 'rooms', 'clients', 'development'})
     require(type(c['development']) is bool)
     base = urlsplit(c['public_url'])
     require(base.path == '' and bool(base.hostname) and not base.query and not base.fragment and not base.username and not base.password)
@@ -56,6 +57,10 @@ def validate_config(c):
             require(a in c['agents'] and c['agents'][a]['tenant'] == r['tenant'])
     for cid, redirects in c['clients'].items():
         require(bool(cid) and isinstance(redirects, list) and bool(redirects))
+        if c.get('cimd'):
+            from .cimd import validate_url
+            require(not c['development'])
+            validate_url(cid)
         for redirect in redirects:
             p = urlsplit(redirect)
             require(not p.fragment and not p.username and not p.password and bool(p.hostname))
@@ -79,6 +84,7 @@ class Relay:
             CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, room TEXT, sender TEXT, recipient TEXT, body TEXT, created REAL, ack REAL);
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, grant_id TEXT REFERENCES grants(id), agent TEXT, room TEXT, url TEXT, secret TEXT, expires REAL);
             CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, subscription TEXT REFERENCES subscriptions(id), message TEXT REFERENCES messages(id), attempts INTEGER DEFAULT 0, due REAL, lease TEXT, leased_until REAL DEFAULT 0, state TEXT DEFAULT 'queued', accepted REAL);
+            CREATE TABLE IF NOT EXISTS callback_checks(id TEXT PRIMARY KEY, verified REAL);
             CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,seq);
             CREATE INDEX IF NOT EXISTS pending ON deliveries(state,due);
             ''')
@@ -97,13 +103,19 @@ class Relay:
             d.close()
     def admin(self, token):
         require(isinstance(token, str) and hmac.compare_digest(digest(token), self.admin_hash))
-    def invite(self, token, agent, scopes, ttl=600):
+    def invite(self, token, agent, scopes, ttl=600, *, only_unpaired=False):
         self.admin(token)
         require(agent in self.config['agents'])
         require(isinstance(scopes, list) and bool(scopes) and set(scopes) <= set(self.config['agents'][agent]['scopes']))
         require(type(ttl) is int and 1 <= ttl <= 86400)
         code = fresh()
         with self.db() as d:
+            d.execute("BEGIN IMMEDIATE")
+            if only_unpaired:
+                require(not d.execute("SELECT 1 FROM grants WHERE agent=? AND revoked=0", (agent,)).fetchone(),
+                        "Already connected. Revoke this role before replacing it.")
+                require(not d.execute("SELECT 1 FROM codes WHERE agent=? AND expires>?", (agent,time.time())).fetchone(),
+                        "Connection in progress. Finish Connect or revoke this role first.")
             d.execute('DELETE FROM invites WHERE agent=? OR expires<=?', (agent, time.time()))
             d.execute('INSERT INTO invites VALUES(?,?,?,?)', (digest(code), agent, canonical(sorted(set(scopes))), time.time()+ttl))
         return {'invitation': code, 'agent': agent, 'expires_in': ttl}
@@ -127,6 +139,9 @@ class Relay:
         require(1 <= len(p.get('state', '')) <= 512)
         scopes = p.get('scope', '').split()
         require(bool(scopes) and set(scopes) <= SCOPES)
+        if self.config.get('cimd'):
+            from .cimd import verify
+            verify(p['client_id'], [p['redirect_uri']])
         req = fresh()
         with self.db() as d:
             d.execute('BEGIN IMMEDIATE')
@@ -149,6 +164,7 @@ class Relay:
         from urllib.parse import urlencode
         return p['redirect_uri'] + ('&' if '?' in p['redirect_uri'] else '?') + urlencode({'code': code, 'state': p['state'], 'iss': self.config['public_url']})
     def exchange(self, p):
+        require(not {'client_secret','client_assertion','client_assertion_type'}.intersection(p))
         access, refresh = fresh(), fresh()
         replay = False
         with self.db() as d:
@@ -257,12 +273,26 @@ class Relay:
         self.callback(a['agent'],url)
         require(type(ttl) is int and 60 <= ttl <= 86400)
         signing_key(secret)
-        sid, nonce = fresh(), fresh()
-        status, body = transport(url,secret,sid,fresh(),{'type':'verification','challenge':nonce}, self.config['development'])
-        require(200 <= status < 300 and json.loads(body).get('challenge') == nonce)
+        sid = digest(canonical([a['id'], 'message.created', {'room':room}, url]))
+        with self.db() as d:
+            existing = d.execute('SELECT id,secret,expires FROM subscriptions WHERE grant_id=? AND room=? AND url=?',(a['id'],room,url)).fetchone()
+            check = d.execute('SELECT verified FROM callback_checks WHERE id=?', (existing['id'],)).fetchone() if existing else None
+        if existing:
+            require(hmac.compare_digest(existing['secret'],secret))
+            sid = existing['id']
+        needs_check = not check or check['verified'] < time.time()-600 or existing['expires'] <= time.time()
+        if needs_check:
+            nonce = fresh()
+            try:
+                status, body = transport(url,secret,sid,fresh(),{'type':'verification','challenge':nonce}, self.config['development'])
+                require(200 <= status < 300 and hmac.compare_digest(json.loads(body)['challenge'], nonce))
+            except Exception:
+                raise RuntimeError('challenge_failed') from None
         with self.db() as d:
             d.execute('BEGIN IMMEDIATE')
             self.auth(token,'events:subscribe',d)
+            if needs_check:
+                d.execute('INSERT OR REPLACE INTO callback_checks VALUES(?,?)',(sid,time.time()))
             # Same grant/room/URL renewal retains delivery identity and key.
             old = d.execute('SELECT * FROM subscriptions WHERE grant_id=? AND room=? AND url=?',(a['id'],room,url)).fetchone()
             if old:
@@ -277,6 +307,12 @@ class Relay:
         a = self.auth(token,'events:subscribe')['agent']
         with self.db() as d:
             d.execute('UPDATE subscriptions SET expires=0 WHERE id=? AND agent=?',(subscription_id,a))
+        return {}
+    def unsubscribe_target(self, token, room, url):
+        grant = self.auth(token,'events:subscribe')
+        require(self.member(grant['agent'],room))
+        with self.db() as d:
+            d.execute('UPDATE subscriptions SET expires=0 WHERE grant_id=? AND room=? AND url=?',(grant['id'],room,url))
         return {}
     def dispatch_one(self, transport):
         now, lease = time.time(), fresh()
@@ -312,7 +348,7 @@ def signing_key(secret):
         key = base64.b64decode(secret[6:], validate=True)
     except (ValueError,TypeError):
         raise Denied() from None
-    require(len(key) == 32)
+    require(24 <= len(key) <= 64)
     return key
 
 def signature(secret, event_id, timestamp, body):

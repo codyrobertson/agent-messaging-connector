@@ -96,7 +96,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                         {'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
                 if path == '/join' and hasattr(self.server, 'join_page'):
                     return self.reply(200,self.server.join_page,'text/html; charset=utf-8',
-                        {'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
+                        {'Content-Security-Policy': f"default-src 'none'; script-src 'sha256-{self.server.join_hash}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
                 if path == '/health':
                     return self.reply(200,{'ok':True,'version':VERSION})
                 if admin_enabled and path in ('/admin','/admin.js'):

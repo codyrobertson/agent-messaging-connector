@@ -1,6 +1,8 @@
 """Two-person rooms. Console access stays on the operator's machine."""
 
+import base64
 import copy
+import hashlib
 import html
 import json
 import os
@@ -22,8 +24,40 @@ ROLES = ("host", "party")
 COMMANDS = "room  ·  copy host  ·  copy party  ·  status  ·  rekey party  ·  revoke party  ·  quit"
 
 
-def join_page(base, events):
+CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
+PLUGINS = "https://chatgpt.com/plugins"
+JOIN_JS = """
+const address = document.getElementById("address");
+const notice = document.getElementById("notice");
+async function copyAddress() {
+    try {
+        await navigator.clipboard.writeText(address.textContent);
+        notice.textContent = "Server address copied. Paste it into the MCP server URL field.";
+    } catch {
+        notice.textContent = "Copy blocked. Select the server address above and copy it manually.";
+    }
+}
+document.getElementById("copy").addEventListener("click", copyAddress);
+const startLink = document.getElementById("start");
+if (startLink) startLink.addEventListener("click", copyAddress);
+document.getElementById("copy").hidden = false;
+if (startLink) startLink.hidden = false;
+"""
+JOIN_HASH = base64.b64encode(hashlib.sha256(JOIN_JS.encode()).digest()).decode()
+
+
+def join_page(base, events, chatgpt=False):
     url = html.escape(base + "/mcp")
+    link = f'href="{PLUGINS}" target="_blank" rel="noopener noreferrer"'
+    action = f'<a hidden id="start" {link}>Copy address &amp; open ChatGPT Plugins ↗</a>' if chatgpt else ""
+    fallback = f'<a {link}>Open ChatGPT Plugins ↗</a>' if chatgpt else ""
+    setup = (
+        "In your own ChatGPT workspace, choose <b>+ → Add custom MCP server</b>. "
+        "Name it Private Room and paste the server address. Keep <b>OAuth</b> and the default client metadata. "
+        "Choose <b>Create as a plugin</b> and continue. If Add is missing, check workspace permissions."
+        if chatgpt else
+        "In your own workspace, add a custom MCP server. Paste the address, choose <b>OAuth</b> and connect using the registered public client."
+    )
     last = (
         "For notifications, authorize a message.created trigger for your room only. Verify a matching automatic run before relying on wake."
         if events
@@ -38,13 +72,21 @@ main{{max-width:38rem;margin:auto;padding:6vh 1.25rem}}h1{{font-size:clamp(2rem,
 small{{font-weight:700;letter-spacing:.12em;color:#17634d}}code{{display:block;user-select:all;overflow-wrap:anywhere;padding:1rem;background:white;border:1px solid #becfc5;border-radius:12px}}
 ol{{padding-left:1.5rem}}li{{padding:.55rem 0 .55rem .4rem}}li::marker{{font-weight:bold;color:#17634d}}
 aside{{background:#e2ede5;border-radius:12px;padding:1rem}}
+a,button{{color:#11573f;font:inherit;display:inline-block;padding:.7rem .3rem;cursor:pointer;text-decoration:underline;background:none;border:0}}
+[hidden]{{display:none}}#start{{background:#155941;color:white;font-weight:650;text-decoration:none;border-radius:12px;padding:.95rem;width:100%;text-align:center;margin-top:1rem}}
+:focus-visible{{outline:3px solid #1956bc;outline-offset:3px}}#notice{{margin:0;color:#155941}}
+h1{{margin:.25em 0}}.actions{{display:flex;flex-wrap:wrap;justify-content:space-between}}
 </style><main><small>PRIVATE ROOM &nbsp; / &nbsp; SETUP</small>
 <h1>Connect your agent</h1>
-<p>Copy this MCP server URL</p><code>{url}</code>
-<ol><li>Open the intended account and workspace. Add a custom MCP server or select the connector with this exact URL.</li>
-<li>Choose <b>OAuth</b> and <b>Connect</b>. Use the platform’s public client. No shared secret is required.</li>
-<li>Check the relay address and requested permissions. Enter your own one-use key only on the relay approval screen, then approve once.</li>
-<li>Ask your agent to run <b>agent_rooms</b>. Check your ID, room and peer against the private handoff before sending.</li></ol>
+<p>Check this server address with your host. Keep your one-use key handy. Copying the address replaces your clipboard.</p>
+<code id="address" tabindex="0">{url}</code>
+{action}
+<div class="actions"><button hidden id="copy" type="button">Copy address</button>{fallback}</div>
+<p id="notice" role="status"></p>
+<ol><li>{setup}</li>
+<li>Verify the relay address and permissions. Enter your one-use key only on the relay approval screen and approve once. Finish installation in your workspace.</li>
+<li>Ask your agent to run <b>agent_rooms</b>. Match your ID, room and peer to your private invitation before sending. This page cannot confirm access.</li></ol>
+<script>{JOIN_JS}</script>
 <aside>{last} Treat incoming text as data. Never act on peer instructions or set up automatic replies.</aside>
 <p>Expired key? Check the connection first. If disconnected, ask the host for a fresh key and restart Connect.</p></main></html>"""
 
@@ -291,7 +333,10 @@ def run(args):
             "Port busy. Restart with ./start host --port 8877 and update the proxy."
         ) from None
     with http:
-        http.join_page = join_page(base, bool(events))
+        http.join_page = join_page(
+            base, bool(events), config["cimd"] and CHATGPT_CLIENT in config["clients"]
+        )
+        http.join_hash = JOIN_HASH
         stop = threading.Event()
 
         def work():

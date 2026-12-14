@@ -90,6 +90,50 @@ class Host(unittest.TestCase):
         self.assertEqual(status, 200)
         return tokens["access_token"]
 
+    def test_plugins_handoff(self):
+        from agent_connector.host import CHATGPT_CLIENT, PLUGINS, JOIN_HASH
+        import base64
+        import hashlib
+
+        self.base = "https://relay.example.test"
+        self.port = test_system.port()
+        self.output = ""
+        # Simulate the metadata response only. Run the normal CLI and verifier.
+        fixture = (
+            "import runpy, agent_connector.cimd as cimd; "
+            "cimd.fetch=lambda client: dict(client_id=client, client_name='Example', "
+            "redirect_uris=['https://client.example.test/callback'], "
+            "token_endpoint_auth_method='none'); runpy.run_path('start')"
+        )
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", fixture, "host", "--port", str(self.port),
+             "--client-id", CHATGPT_CLIENT, "--redirect", "https://client.example.test/callback"],
+            cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        self.process.stdin.write(self.base + "\n")
+        self.process.stdin.flush()
+        self.assertIn(self.base + "/mcp", self.lines(7))
+        room = self.command("room", 4).splitlines()[0].split()[-1]
+        status, page, headers = self.http("GET", "/join")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("script-src 'sha256-" + JOIN_HASH + "'", headers["Content-Security-Policy"])
+        script = page.split("<script>")[1].split("</script>")[0]
+        self.assertEqual(base64.b64encode(hashlib.sha256(script.encode()).digest()).decode(), JOIN_HASH)
+        self.assertEqual(page.count('href="' + PLUGINS + '"'), 2)
+        self.assertEqual(page.count('rel="noopener noreferrer"'), 2)
+        self.assertIn('id="start"', page)
+        self.assertIn('id="copy"', page)
+        self.assertIn("clipboard.writeText(address.textContent)", script)
+        self.assertIn(">" + self.base + "/mcp</code>", page)
+        self.assertIn("manual inbox reads", page)
+        self.assertEqual(page.count("<li>"), 3)
+        for fragment in [room, "<form", "<input", "fetch(", "localStorage", "location."]:
+            self.assertNotIn(fragment, page)
+        for path in (self.root / "runtime/host").glob("*.txt"):
+            self.assertNotIn(path.read_text().split()[-1], page)
+
     def test_first_run_two_keys_two_clients_restart(self):
         self.launch()
         room = self.command("room", 4).splitlines()[0].split()[-1]
@@ -99,6 +143,7 @@ class Host(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(self.base + "/mcp", html)
         self.assertNotIn(room, html)
+        self.assertNotIn("ChatGPT", html)
         self.assertNotIn("<form", html)
         self.assertEqual(headers["Cache-Control"], "no-store")
         for path in ["/setup", "/admin"]:

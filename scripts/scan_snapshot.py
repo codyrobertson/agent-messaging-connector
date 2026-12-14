@@ -19,6 +19,10 @@ for name in filter(None,files):
     except UnicodeDecodeError:
         errors.append((name,'unreviewed binary'));continue
     if any(re.search(pattern,text) for pattern in patterns):errors.append((name,'credential-like literal'))
+    if name == "agent_connector/host.py":
+        # Only these exact, public platform constants. Keep scanning all other URLs.
+        text = re.sub(r'^PLUGINS = "https[:]//chatgpt\.com/plugins"$', '', text, flags=re.M)
+        text = re.sub(r'^CHATGPT_CLIENT = "https[:]//chatgpt\.com/oauth/client\.json"$', '', text, flags=re.M)
     for url in re.findall(r'https?://[a-zA-Z0-9_.:-]+',text):
         host=urlsplit(url).hostname or ''
         if name == "scripts/prove_self_host.py" and host == "host.docker.internal":

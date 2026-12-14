@@ -38,6 +38,18 @@ Use `copy host` for your own connection. Each person opens the link and connects
 from their own signed-in platform account. Keys expire in ten minutes and
 never appear in logs or URLs. The public setup page never asks for a key.
 
+For hosts using ChatGPT’s verified OAuth client metadata, the guest can choose
+**Copy address & open ChatGPT Plugins** on the setup page. This overwrites the
+clipboard with the public MCP address only. Keep the private invitation available.
+
+1. In the intended account, choose **+ → Add custom MCP server**, name the plugin,
+   paste the address, keep OAuth and default metadata, then choose **Create as a plugin**.
+2. Verify the relay and scopes. Use the key once on its approval screen. Finish installing.
+3. Ask the agent to run `agent_rooms` and compare the result with the private invitation.
+
+If clipboard access fails, select the address manually and open the separate link.
+The link cannot install a plugin or grant access. Other clients get generic MCP instructions.
+
 Run `status` to check both connections. A subscription alone cannot prove a
 native wake. For a lost key use `rekey party` then `copy party`. To replace a
 connected guest first use `revoke party`. The same commands work with `host`.

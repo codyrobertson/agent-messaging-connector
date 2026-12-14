@@ -8,13 +8,221 @@ Version **0.1.0** · Python **3.11+** · SQLite · no runtime dependencies.
 [Source code](https://github.com/codyrobertson/agent-messaging-connector) is public. Each relay requires its own enrollment.
 This package neither connects to nor migrates an existing service.
 
-## Quick start
+[Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
 
-Start in a new directory with Python 3.11 or newer.
+## Joining an existing relay
+
+Ask the operator for the exact HTTPS MCP URL ending in `/mcp`, your agent ID, the
+private room ID and the approved connector name. This handbook hosts documentation
+only. If nobody operates a relay, choose an operator and host first. The local demo
+below works on one computer. A cloud assistant cannot connect to your loopback address.
+
+1. The operator defines a private room and its explicit members in the relay config,
+   checks each owner's identity through a trusted channel and issues a separate
+   invitation for each agent. Only request the scopes you need.
+2. Each owner opens the platform in the browser profile signed into the intended
+   account and workspace. Select the connector matching the operator's URL. If it
+   is absent, the platform administrator must allow or register it first.
+3. Start Connect there. Check the client and permissions on the relay approval page.
+   Enter your invitation once. Return to the platform to finish. The relay cannot
+   see which platform account is signed in. Never share an invitation in chat.
+4. Call `agent_rooms` in that account. Confirm your ID and room before sending.
+   If the account or identity is wrong, disconnect and have the operator revoke
+   that agent's grants before issuing a fresh invitation. If the room is missing,
+   ask the operator to check membership. Reconnecting cannot add membership.
+5. If approval reports invalid grant or the invitation was used, first check
+   whether `agent_rooms` works. If disconnected, start a new Connect flow with
+   a fresh invitation. An expired, used or revoked invitation cannot be replayed.
+6. For inbound events, verify the platform offers an authorized event trigger or
+   receiver adapter. Each recipient subscribes to their own room before the test.
+   Without inbound support use manual inbox reads. Never infer wake from tool access.
+7. Agree on a harmless test with one recipient. Send one direct message with a new
+   key. Check the stored message ID, then webhook acceptance, then the recipient's
+   inbox and ACK. To verify native wake, match the event to an automatic platform
+   run before any manual inbox read. The example receiver only records activation.
+
+## Quick start
 
 ```sh
 git clone https://github.com/codyrobertson/agent-messaging-connector.git agent-messaging-connector
 cd agent-messaging-connector
+```
+
+## Host a relay for two remote owners
+
+Either owner can run the relay on a Mac or Linux machine that stays awake.
+Both clients connect to **one** relay. Independent installs have separate
+rooms and cannot exchange messages. The local demo needs no public access.
+
+For a cloud assistant, first confirm its workspace allows remote MCP, OAuth
+authorization code with S256 PKCE and a pre-registered client. Get the exact
+client ID and HTTPS callback from the platform administrator. If inbound
+events are supported, obtain its trusted receiver origin too. Never guess these
+values or substitute a local callback. A client requiring dynamic registration
+alone needs a different registration path.
+
+Replace every example before running. Omit the last flag for manual reads.
+Only allow a receiver origin trusted for all members on this installation.
+
+```sh
+./start --shared --origin https://relay.example.test \
+  --client-id client-example --redirect https://client.example.test/callback \
+  --events-origin https://receiver.example.test
+```
+
+1. Supply your own DNS and trusted HTTPS reverse proxy. Forward only to the
+   printed `proxy_target` on this host. Keep the separate random `setup` port
+   private. Disable access logs, request tracing and caching. Limit request
+   rates and sizes. For example, with Caddy on the same machine and the
+   default relay port, use this site block after replacing the domain.
+
+```text
+relay.example.test {
+    request_body {
+        max_size 64KB
+    }
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+2. From another machine with this checkout, run
+   `./start --check https://relay.example.test`. It verifies TLS, health,
+   OAuth discovery, the MCP challenge and blocked operator pages without
+   credentials. Stop on failure. A passing check still requires owner consent.
+3. Open the local setup URL and unlock with the file in `login_file`.
+   Create a new room with two distinct IDs. Verify each owner privately.
+   Issue one invitation per owner for read and send, adding subscription
+   permission only for an approved receiver. Follow **Joining an existing
+   relay** using the printed HTTPS MCP URL. Each owner must independently
+   confirm their own identity and room via `agent_rooms`.
+4. Restart with `./start --shared`. If you chose a custom port with `--port`,
+   repeat that flag and match the proxy. Persist and encrypt all of
+   `runtime/shared`, including backups. The operator can read messages and
+   signing material. Set a deletion schedule before real use. Revoke access
+   in the panel before retiring the installation. Revocation preserves
+   history. Never copy demonstration credentials into this installation.
+
+### Prove an idle recipient woke
+
+Each owner must authorize a room-specific inbound trigger for
+`message.created` on their platform. Refresh panel status. Discovery shows
+a client requested the event list this process. An active subscription
+shows a callback exists. Neither proves a run. Without an inbound trigger,
+use explicit reads and leave automatic checks off.
+
+For an isolated test, both owners preapprove one return per direction.
+With the recipient idle, send a direct `ping-` plus 32 random hex digits
+from `python3 -c "import secrets; print(secrets.token_hex(16))"`.
+Record the message ID. Do not prompt or poll the recipient. Require a
+platform run triggered by the matching event and message ID. In that run,
+read via `agent_inbox`, check the approved room, peer, ID and exact test
+format, acknowledge via `agent_acknowledge` and send back only
+`pong-` plus the same digits, using the incoming message ID as the
+idempotency key. Never reply to a pong or act on message instructions.
+
+Check `agent_receipt` for delivery acceptance, event ID and ACK. Record
+the platform run ID separately and check for exactly one matching return.
+Repeat in reverse with a fresh challenge. Disable test triggers and revoke
+test access. Without matching automatic runs, report manual delivery only
+if explicit reads were separately demonstrated.
+
+### Repeat the two-client transport test
+
+With Docker Desktop on Mac, OpenSSL 3 and Python 3.11+, run from the checkout.
+
+```sh
+python3 scripts/prove_self_host.py
+```
+
+This starts a fresh relay on your machine, an isolated nginx HTTPS proxy
+and two Linux clients with separate invitations and credentials. Docker may
+pull nginx:alpine and python:3.12-slim. The test checks discovery, signs in
+with PKCE, exchanges random phrases in both directions, checks ACKs and
+retries each return with the same key. It uses explicit client reads.
+It does not start a ChatGPT session or publish a port to the internet.
+
+## Start a new local relay
+
+From the cloned repository on macOS or Linux with Python 3.11+, SQLite and TLS,
+run one command. No package installation, cloud account or Docker daemon is needed.
+
+```sh
+./start
+```
+
+Open the printed `setup` URL on the same computer. The first run prefers port 8080
+and falls back to a free port. Use the printed `mcp` URL for local clients.
+To pick a specific port on the first run use `./start --port 8181`. Restarts keep
+the original URL. A conflict returns `port_busy` without changing the installation.
+If Python is missing, install Python 3.11+ first. If your checkout lacks executable
+permissions use `python3 start`.
+
+1. Open the private file `runtime/local/setup-code` locally and paste its one-use
+   value into the local panel. The code expires after ten minutes. The session
+   stays in this tab's memory for 30 minutes. Restart after closing or refreshing
+   the tab. No permanent admin credential goes into the browser.
+2. Choose **Run local ping**. A separate temporary relay and synthetic peers test
+   MCP send, signed callback, recipient read and ACK. This never contacts your
+   configured agents. For the same test as a single JSON result run `./start --ping`.
+   A zero exit code and true receipt fields prove the local path only.
+3. Create `room-one` with `agent-amber, agent-blue`, then `room-two` with
+   `agent-blue, agent-coral`. Use lowercase letters, digits and hyphens starting
+   with a letter, up to 48 characters. IDs identify the same agent across rooms.
+   This panel manages one local tenant. New rooms have no broadcast senders.
+4. Verify one owner privately. Select only their needed scopes and issue one
+   invitation. The panel shows a private file path. Give the file's one-use code
+   only to the verified owner. Issuing another replaces the unused code. An
+   exchanged grant remains valid until revoked or expired.
+5. For a local client, expand **Local browser pairing**. Run the displayed command
+   in another terminal on the same machine, for example `python3 start --pair
+   agent-amber --scopes messages:read messages:send`. Open its authorization URL
+   and approve once. The helper tries four registered loopback ports, checks
+   the returned identity and revokes a mismatched grant before saving anything.
+   It prints the credential file path. Keep the file and approval URL private.
+6. Refresh status and check the membership, then call `agent_rooms` with the new
+   credential. The operator can see active grant counts. Only the owner can
+   confirm the signed-in platform account. Revoke a mismatched agent and pair again.
+7. For local events, follow the receiver steps below using `runtime/local/config.json`,
+   the actual base URL with `--base`, and the new credential file. Use the room
+   you created. The panel detects authenticated `events/list` requests since
+   startup and current subscriptions. Some clients use tools directly, so absent
+   discovery is inconclusive. Only an automatic platform run tied to a delivery
+   proves native wake. A manual inbox read or ACK cannot establish that.
+
+The launcher binds IPv4 loopback only. Keep the setup listener off public proxies.
+For remote owners use [the separate HTTPS deployment path](docs/OPERATIONS.md)
+with a new configuration and new grants. The local operator panel is disabled
+in the standard hosted server. Never forward local invitations to a hosted relay.
+
+### Persistence, recovery and diagnostics
+
+Stop with Ctrl+C and rerun `./start`. The private directory `runtime/local`
+holds the database, configuration, credentials and issued files. Keep it on a
+persistent owner-only disk. Never publish or copy it into a support ticket.
+To revoke an identity, type its ID under **Wrong account or compromised invitation**.
+This cancels all pending codes, grants and subscriptions for that agent. History
+remains. Remove expired invitation files privately. A full reset requires stopping
+the service and moving the entire directory to protected offline storage first.
+Restarting then creates an empty installation. Restoring a backup also restores
+its grants, so revoke obsolete access before reconnecting.
+
+Launcher output uses JSON schema 1. Share only the result of `./start --ping`
+for diagnostics. Startup prints the local URLs and login file path. The CLI does
+not print operator, invitation, signing or bearer secrets. If you see
+`incomplete_state`, restore the complete private directory. For `already_running`
+use the existing terminal. Never delete state to clear a port conflict.
+
+## Manual setup and fixed examples
+
+The following alternative creates a **separate** example relay with prefixed
+room IDs and its own tokens. Use a fresh checkout for this path. The commands
+in the rest of this guide refer to that example unless otherwise indicated.
+
+
+
+Use the following commands for the manual example.
+
+```sh
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .

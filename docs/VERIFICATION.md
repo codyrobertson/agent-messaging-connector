@@ -29,7 +29,7 @@ python -m unittest discover -s tests -v
 python scripts/scan_snapshot.py
 ```
 
-All nine scenarios passed locally on Python 3.11, 3.12 and 3.13. The workflow
+The original nine scenarios passed locally on Python 3.11, 3.12 and 3.13. The workflow
 defines the same matrix. [GitHub Actions](https://github.com/codyrobertson/agent-messaging-connector/actions) shows the result for each published commit. The official Python MCP SDK 2.3.0 negotiated 2025-06-18, discovered seven
 tools and called agent_rooms.
 
@@ -44,3 +44,16 @@ Before relying on native wake, verify the external HTTPS endpoint and the
 platform adapter with an authorized test account. Record the delivery ID, the
 platform's inbound run ID and the recipient ACK separately. The included local
 receiver test proves HTTP activation only.
+
+
+## Local launcher coverage
+
+The setup suite runs the executable from a clean source copy. It checks missing
+components, a busy port, disallowed origins and hosts, single-use panel login,
+two overlapping rooms, disabled events, owner confirmation, revocation, recovery
+after abrupt termination and rejection of the previous browser session. A separate
+case occupies the first callback port and attempts pairing with the wrong identity.
+The helper must reject and revoke the grant without creating a credential file.
+The dry ping uses disposable actors and checks a signed receipt, recipient read,
+ACK and duplicate suppression. The existing HTTP tests cover used and expired
+invitations and retry across restart, including the 30-second lease recovery window.

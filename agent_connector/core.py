@@ -39,7 +39,7 @@ def validate_config(c):
     base = urlsplit(c['public_url'])
     require(base.path == '' and bool(base.hostname) and not base.query and not base.fragment and not base.username and not base.password)
     require(base.scheme == 'https' or (c['development'] is True and base.scheme == 'http' and base.hostname == '127.0.0.1'))
-    require(bool(c['clients']) and bool(c['agents']))
+    require(bool(c['clients']) and isinstance(c['agents'], dict) and (bool(c['agents']) or not c['rooms']))
     for aid, a in c['agents'].items():
         require(isinstance(aid, str) and 1 <= len(aid) <= 64)
         require(set(a) == {'tenant', 'scopes', 'callback_origins'})
@@ -244,7 +244,7 @@ class Relay:
                 require(a == m['recipient'])
                 d.execute('UPDATE messages SET ack=COALESCE(ack,?) WHERE id=?',(time.time(),message_id))
             row = d.execute('SELECT ack FROM messages WHERE id=?',(message_id,)).fetchone()
-            return {'message_id':message_id,'acknowledged_at':row['ack'], 'notifications':[dict(r) for r in d.execute('SELECT state,attempts,accepted FROM deliveries WHERE message=?',(message_id,))]}
+            return {'message_id':message_id,'acknowledged_at':row['ack'], 'notifications':[dict(r) for r in d.execute('SELECT id AS event_id,state,attempts,accepted FROM deliveries WHERE message=?',(message_id,))]}
     def callback(self, agent, url):
         require(isinstance(url,str) and len(url) <= 2048)
         p = urlsplit(url)
@@ -282,7 +282,7 @@ class Relay:
         now, lease = time.time(), fresh()
         with self.db() as d:
             d.execute('BEGIN IMMEDIATE')
-            r = d.execute('''SELECT d.*,s.url,s.secret,s.agent,s.room,s.expires,g.revoked,g.scopes,m.sender,m.seq,m.recipient
+            r = d.execute('''SELECT d.*,s.url,s.secret,s.agent,s.room,s.expires,g.revoked,g.scopes,m.sender,m.seq,m.recipient,m.created
                 FROM deliveries d JOIN subscriptions s ON s.id=d.subscription JOIN grants g ON g.id=s.grant_id JOIN messages m ON m.id=d.message
                 WHERE d.state='queued' AND d.due<=? AND d.leased_until<=? ORDER BY d.due LIMIT 1''',(now,now)).fetchone()
             if not r:
@@ -292,7 +292,9 @@ class Relay:
         try:
             require(allowed)
             self.callback(r['agent'],r['url'])
-            payload = {'eventId':r['id'], 'name':'message.created', 'data':{'message_id':r['message'],'room':r['room'],'sender':r['sender'],'seq':r['seq']}}
+            import datetime
+            created = datetime.datetime.fromtimestamp(r['created'],datetime.timezone.utc)
+            payload = {'eventId':r['id'], 'timestamp':created.isoformat().replace('+00:00','Z'), 'cursor':None, 'name':'message.created', 'data':{'message_id':r['message'],'room':r['room'],'sender':r['sender'],'seq':r['seq']}}
             status,_ = transport(r['url'],r['secret'],r['subscription'],r['id'],payload,self.config['development'])
         except Denied:
             status = 410

@@ -21,6 +21,8 @@ for name in filter(None,files):
     if any(re.search(pattern,text) for pattern in patterns):errors.append((name,'credential-like literal'))
     for url in re.findall(r'https?://[a-zA-Z0-9_.:-]+',text):
         host=urlsplit(url).hostname or ''
+        if name == "scripts/prove_self_host.py" and host == "host.docker.internal":
+            continue  # Docker Desktop gateway for the temporary TLS proxy only
         if host not in allowed and not host.endswith(('.example.test','.example.invalid')):
             errors.append((name,'nonexample network host'))
 if errors:

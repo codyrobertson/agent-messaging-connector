@@ -12,7 +12,7 @@ The operator and anyone with volume or shell access may read messages and signin
 
 1. Create a **blank project** and a dedicated pilot environment. Add one empty service. Check the target project, environment and service before each change. Keep all existing deployments untouched.
 2. Attach one new persistent volume at `/data`. Select **one replica** in one region. SQLite requires a single writer here. Keep the service awake during event tests. Volume-backed redeployments can interrupt delivery briefly.
-3. Choose the repository root and the reviewed revision containing both `/railway.toml` and `Dockerfile.railway`. Set the Railway config file path to `/railway.toml`. Confirm the deployment uses `Dockerfile.railway` and its start command. Avoid the local launcher's Dockerfile. Disable automatic deployments from unreviewed changes.
+3. Use a local upload from the reviewed commit below. Set the health check to `/health` with a 60-second timeout and restart on failure with three retries. Set resource limits appropriate to your plan. Leave the start command empty. The upload uses the dedicated Dockerfile. The repository root Dockerfile is for a different mode. Do not connect the full repository as an automatic deployment.
 4. Under **Settings → Networking → Public Networking**, choose **Generate Domain** for target port `8080`. This exposes the pilot to the internet. Keep exactly one generated HTTPS domain. Railway supplies `RAILWAY_PUBLIC_DOMAIN` as a hostname without a scheme or path. Do not override it. Expose no operator port, dashboard or database.
 5. Set the service variables below and deploy the reviewed revision. If Railway created an earlier deployment before the domain was assigned, redeploy after configuration. Verify the endpoint before creating invitations.
 
@@ -23,6 +23,22 @@ The operator and anyone with volume or shell access may read messages and signin
 | `CLANKER_EVENTS` | `off` by default for manual reads. Choose `on` only for an approved event trial. Each recipient must still authorize a room-specific subscription. |
 
 The redirect is distinct from the MCP server address and event receiver. Never put keys, client secrets or signed callback URLs into these variables.
+
+## Upload the service
+
+Confirm a clean checkout at the intended commit. Use an authenticated Railway CLI.
+Replace all three IDs with the dedicated target. The helper copies the committed
+Python package and license files to a temporary directory with the Railway build
+recipe named `Dockerfile`. It excludes local state, credentials and Git history.
+
+```sh
+python3 scripts/scan_snapshot.py
+upload=$(python3 scripts/railway_bundle.py) && (
+  cd "$upload" && railway up -p PROJECT_ID -e ENVIRONMENT_ID -s SERVICE_ID --detach
+)
+```
+
+Wait for the deployment to report success before testing.
 
 ## Verify and pair
 

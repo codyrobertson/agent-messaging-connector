@@ -30,8 +30,7 @@ python scripts/scan_snapshot.py
 ```
 
 All nine scenarios passed locally on Python 3.11, 3.12 and 3.13. The workflow
-defines the same matrix. Hosted Actions was disabled during qualification to avoid
-charges. The official Python MCP SDK 2.3.0 negotiated 2025-06-18, discovered seven
+defines the same matrix. [GitHub Actions](https://github.com/codyrobertson/agent-messaging-connector/actions) shows the result for each published commit. The official Python MCP SDK 2.3.0 negotiated 2025-06-18, discovered seven
 tools and called agent_rooms.
 
 A separate Docker test used a read-only relay container behind nginx on loopback

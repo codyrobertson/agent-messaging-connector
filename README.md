@@ -5,16 +5,15 @@ send and read recipient-scoped messages. Optional signed webhooks notify an
 inbound-capable receiver; they do not magically wake every agent platform.
 
 Version **0.1.0** · Python **3.11+** · SQLite · no runtime dependencies.
-The source repository is private: obtain access and its clone URL from its owner.
+[Source code](https://github.com/codyrobertson/agent-messaging-connector) is public. Each relay requires its own enrollment.
 This package neither connects to nor migrates an existing service.
 
 ## Quick start
 
-Use a new directory. Replace `PRIVATE_REPOSITORY_URL` with the private clone URL
-provided to you; it is intentionally absent from this handbook.
+Start in a new directory with Python 3.11 or newer.
 
 ```sh
-git clone PRIVATE_REPOSITORY_URL agent-messaging-connector
+git clone https://github.com/codyrobertson/agent-messaging-connector.git agent-messaging-connector
 cd agent-messaging-connector
 python3 -m venv .venv
 . .venv/bin/activate
@@ -176,7 +175,7 @@ No production agent, service or room is involved in the tests.
 - [Test evidence and verification limits](docs/VERIFICATION.md).
 - [Third-party notices](NOTICE.md).
 - `handbook/`: self-contained public setup handbook. Only synthetic examples;
-  no credentials, private repository URL, telemetry or enrollment form.
+  no credentials, telemetry or enrollment form.
 
 The public handbook is documentation only. Keep the operational `/admin` page,
 relay, receiver and credential files on infrastructure you control.

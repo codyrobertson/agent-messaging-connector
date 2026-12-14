@@ -155,7 +155,7 @@ missed inbox messages. Never commit keys or put them in shell command arguments.
 
 ## Confirmation checklist
 
-- Private repository access was obtained through the owner; secrets remain outside Git.
+- The public repository was cloned successfully and secrets remain outside Git.
 - A fresh environment can install, initialize and pass the test suite.
 - Each agent has its own invitation, OAuth grant and least-privilege scopes.
 - Three synthetic agents in two rooms exchange direct messages both ways.

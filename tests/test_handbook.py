@@ -31,6 +31,6 @@ class Handbook(unittest.TestCase):
                 if u.fragment:self.assertIn(u.fragment,pages[target].ids)
         self.assertIn('@media(max-width:650px)',(ROOT/'style.css').read_text())
         self.assertIn('navigator.clipboard.writeText(code.textContent)',(ROOT/'app.js').read_text())
-        self.assertIn('PRIVATE_REPOSITORY_URL',(ROOT/'index.html').read_text())
+        self.assertIn('git clone https://github.com/codyrobertson/agent-messaging-connector.git',(ROOT/'index.html').read_text())
         self.assertNotIn('<form',(ROOT/'index.html').read_text())
 if __name__=='__main__':unittest.main()

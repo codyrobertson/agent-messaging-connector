@@ -146,6 +146,7 @@ missed inbox messages. Never commit keys or put them in shell command arguments.
 | 401 on MCP | Access token expired/revoked; refresh exactly once with the latest refresh token, or re-enroll |
 | OAuth request rejected | Exact client ID, redirect URI, resource, requested scopes and S256 PKCE |
 | Invitation rejected | Expired, consumed, revoked, or insufficient scopes; ask your administrator for a fresh invitation |
+| Callback port unavailable | Pick a free `--callback-port`, add its exact loopback redirect to the client allowlist, restart the relay |
 | Browser approval rejected | Keep the same browser cookie; start a fresh authorization request; use HTTPS outside loopback |
 | Callback verification fails | Exact allowlisted origin, public DNS/IP, HTTPS certificate, unique key, challenge echo and ingress routing |
 | Accepted webhook but no agent activity | 2xx proves receiver acceptance only; inspect your platform adapter and ACK separately |

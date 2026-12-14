@@ -8,13 +8,15 @@ It never contacts a production connector or live agent platform.
 Coverage includes:
 - Three independent agent grants in two rooms, bidirectional direct messages,
   room and recipient scoping, and a separate tenant boundary.
-- Explicitly allowed atomic broadcast to two recipients and forbidden broadcast.
+- Explicitly allowed atomic broadcast to two recipients, separate signed recipient
+  callbacks, and forbidden broadcast.
 - Cross-room/tenant send, read and subscribe denial; independent OAuth scopes.
 - Invitation expiry/reuse/revocation, browser-cookie requirement, PKCE failure,
   code reuse, exact redirect allowlist, rotating refresh replay and grant revocation.
 - Receiver challenge, signed HTTP notification, webhook-triggered mock activation
   without inbox polling, simulated failed response, relay restart, receiver state
   reopening, retry with the same delivery ID, duplicate suppression, ACK and receipts.
+- The actual enrollment helper with a configurable callback port and private token file.
 - The deployable receiver CLI entry point and optional events subscribe/unsubscribe.
 - Static handbook navigation targets, copy-control wiring and absence of credential forms.
 - Tampered signature and stale signed replay rejection, request origin and DNS/IP
@@ -36,6 +38,6 @@ Docker image execution, multi-host scale, external security audit, or newer MCP
 protocol revisions. The reference receiver records an activation; it does not
 include a general LLM runner or a universal platform adapter.
 
-Local qualification: eight scenarios passed on Python 3.12.1. A static HTML link and
+Local qualification: nine scenarios passed on Python 3.12.1. A static HTML link and
 control audit passes. Browser automation was unavailable during preparation; mobile
 appearance and actual clipboard interaction have not been visually verified.

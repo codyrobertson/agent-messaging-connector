@@ -243,7 +243,24 @@ class System(unittest.TestCase):
         self.config['rooms']['room-example-one']['members'].append('agent-coral')
         (self.directory/'config.json').write_text(json.dumps(self.config));self.start()
         tokens={a:self.enroll(a)['access_token'] for a in ('agent-amber','agent-blue','agent-coral')}
+        receivers={a:ReceiverInbox(self.directory/(a+'.sqlite3'),'whsec_'+base64.b64encode(secrets.token_bytes(32)).decode()) for a in ('agent-blue','agent-coral')}
+        class FanoutMock(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_POST(mock):
+                receiver=receivers[mock.path.removeprefix('/')]
+                result=receiver.accept(mock.headers,mock.rfile.read(int(mock.headers['Content-Length'])))
+                mock.send_response(200);mock.end_headers();mock.wfile.write(json.dumps(result).encode())
+        self.mock=ThreadingHTTPServer(('127.0.0.1',self.mock_port),FanoutMock)
+        threading.Thread(target=self.mock.serve_forever,daemon=True).start()
+        for a,receiver in receivers.items():
+            self.call(tokens[a],'agent_subscribe',room='room-example-one',url=f'http://127.0.0.1:{self.mock_port}/{a}',secret=receiver.secret)
         sent=self.call(tokens['agent-amber'],'agent_send',room='room-example-one',body='Synthetic fanout',idempotency_key='fanout',broadcast=True)
+        for _ in range(100):
+            if all(len(r.pending())==1 for r in receivers.values()):break
+            time.sleep(.03)
+        for a,receiver in receivers.items():
+            self.assertEqual(len(receiver.pending()),1)
+            self.assertEqual(receiver.pending()[0]['data']['message_id'],next(m['message_id'] for m in sent['messages'] if m['recipient']==a))
         self.assertEqual({m['recipient'] for m in sent['messages']},{'agent-blue','agent-coral'})
         for a in ('agent-blue','agent-coral'):
             messages=self.call(tokens[a],'agent_inbox',room='room-example-one')['messages']
@@ -251,6 +268,36 @@ class System(unittest.TestCase):
             expected=next(m for m in sent['messages'] if m['recipient']==a)
             self.assertEqual(messages[0]['message_id'],expected['message_id'])
         self.assertEqual(self.call(tokens['agent-amber'],'agent_inbox',room='room-example-one')['messages'],[])
+    def test_actual_enrollment_helper_with_configurable_callback_port(self):
+        callback_port=port()
+        self.stop()
+        self.config['clients']['client-example'].append(f'http://127.0.0.1:{callback_port}/callback')
+        (self.directory/'config.json').write_text(json.dumps(self.config));self.start()
+        invitation=self.invite('agent-amber')
+        output=self.directory/'helper-token.json'
+        process=subprocess.Popen([sys.executable,'-u',str(ROOT/'scripts/enroll.py'),'--base',self.base,'--callback-port',str(callback_port),'--output',str(output)],cwd=self.tmp.name,env={**os.environ,'PYTHONPATH':str(ROOT)},stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            process.stdout.readline();url=process.stdout.readline().strip()
+            parsed=urlsplit(url)
+            self.assertEqual(parsed.netloc,f'127.0.0.1:{self.port}')
+            status,body,headers=self.http('GET',parsed.path+'?'+parsed.query)
+            self.assertEqual(status,200)
+            req=re.search('name="request" value="([^"]+)"',body)[1]
+            status,_,headers=self.http('POST','/oauth/authorize',{'request':req,'invitation':invitation},form=True,headers={'Cookie':headers['Set-Cookie'].split(';')[0]})
+            self.assertEqual(status,303)
+            target=urlsplit(headers['Location']);self.assertEqual(target.port,callback_port)
+            connection=http.client.HTTPConnection('127.0.0.1',callback_port,timeout=10)
+            try:
+                connection.request('GET',target.path+'?'+target.query);response=connection.getresponse();response.read();self.assertEqual(response.status,200)
+            finally:connection.close()
+            process.wait(timeout=10);self.assertEqual(process.returncode,0)
+            token=json.loads(output.read_text())['access_token']
+            self.assertEqual(self.call(token,'agent_rooms')['agent'],'agent-amber')
+            self.assertEqual(output.stat().st_mode & 0o077,0)
+        finally:
+            if process.poll() is None:process.terminate();process.wait(timeout=5)
+            process.stdout.close();process.stderr.close()
+
     def test_receiver_cli_entrypoint_and_events_extension(self):
         amber=self.enroll('agent-amber')['access_token'];blue=self.enroll('agent-blue')['access_token']
         keyfile=self.directory/'receiver-key.txt'
@@ -265,6 +312,8 @@ class System(unittest.TestCase):
                 except OSError:time.sleep(.02)
             p={'name':'message.created','arguments':{'room':'room-example-one'},'delivery':{'mode':'webhook','url':f'http://127.0.0.1:{self.mock_port}/hook','secret':keyfile.read_text().strip()}}
             sub=self.rpc(blue,'events/subscribe',p)['result']
+            # Same reachable callback/key has a positive control; only room authorization differs.
+            self.assertIn('error',self.rpc(amber,'events/subscribe',{**p,'arguments':{'room':'room-example-two'}}))
             self.assertIn('refreshBefore',sub)
             self.send(amber,'room-example-one','agent-blue')
             count=0

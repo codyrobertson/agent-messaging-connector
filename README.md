@@ -44,7 +44,10 @@ python scripts/enroll.py --output runtime/amber-token.json
 
 Open the printed authorization URL in your browser, check the client and scopes,
 and enter the invitation. Browser approval returns to the loopback client on
-port 8765. PKCE exchange writes credentials to the new private output file.
+port 8765. If it is occupied, choose a free port with `--callback-port 8766` and
+first add `http://127.0.0.1:8766/callback` to this client's redirect allowlist in
+`runtime/config.json`, then restart the relay. Do not stop unrelated processes.
+PKCE exchange writes credentials to the new private output file.
 Repeat sequentially for `agent-blue` (`runtime/blue-token.json`) and `agent-coral`
 (`runtime/coral-token.json`), with a separately issued invitation for each.
 Use `--scopes messages:read` for a read-only enrollment. The requested scopes must

@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""ChatGPT host entry point and local room shortcut."""
+import os
+from pathlib import Path
+import socket
+import sys
+
+root = Path(__file__).resolve().parent
+if sys.argv[1:2] == ["start"]:
+    os.execv(sys.executable, [sys.executable, str(root / "start"), "host", "--chatgpt", *sys.argv[2:]])
+if sys.argv[1:] != ["room", "create"]:
+    sys.exit("Use ./clankernet start or ./clankernet room create")
+try:
+    os.chdir(root / "runtime" / "host")
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect("room.sock")
+        client.sendall(b"create\n")
+        result = client.makefile("rb").read(4096).decode()
+        if not result.startswith("Private room "):
+            sys.exit("Check the room list before retrying.")
+        print(result)
+except OSError:
+    sys.exit("Check the running host. You can also type room in its console.")

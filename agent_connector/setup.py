@@ -262,6 +262,7 @@ def main():
     parser.add_argument('--check',metavar='HTTPS_ORIGIN',help='Verify public TLS, discovery and control isolation without credentials')
     parser.add_argument('--shared',action='store_true',help='Create or restart the separate HTTPS proxy installation')
     parser.add_argument('--origin',help='Canonical HTTPS relay origin, first shared run only')
+    parser.add_argument('--chatgpt', action='store_true', help='Host with verified ChatGPT metadata and optional OpenAI notifications')
     parser.add_argument('--cimd', action='store_true', help='Pin and verify the HTTPS client metadata URL supplied as client ID')
     parser.add_argument('--client-id',help='Registered platform client identifier')
     parser.add_argument('--redirect',help='Exact HTTPS OAuth redirect URI')
@@ -270,6 +271,8 @@ def main():
     parser.add_argument('--scopes', nargs='+', choices=sorted(SCOPES), default=['messages:read'])
     parser.add_argument('--ping', action='store_true', help='Test disposable peers without touching local state')
     args = parser.parse_args()
+    if args.chatgpt and (args.command != 'host' or args.client_id is not None or args.events_origin is not None):
+        parser.error('--chatgpt requires host and manages the client and notification origin')
     os.umask(0o077)
     try:
         run(args)

@@ -21,7 +21,7 @@ from .shared import origin
 from .webhooks import post
 
 ROLES = ("host", "party")
-COMMANDS = "room  ·  copy host  ·  copy party  ·  status  ·  rekey party  ·  revoke party  ·  quit"
+COMMANDS = "dashboard  ·  room  ·  copy host  ·  copy party  ·  status  ·  rekey party  ·  revoke party  ·  quit"
 
 
 CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
@@ -52,43 +52,57 @@ def join_page(base, events, chatgpt=False):
     action = f'<a hidden id="start" {link}>Copy address &amp; open ChatGPT Plugins ↗</a>' if chatgpt else ""
     fallback = f'<a {link}>Open ChatGPT Plugins ↗</a>' if chatgpt else ""
     setup = (
-        "In your own ChatGPT workspace, choose <b>+ → Add custom MCP server</b>. "
-        "Name it Private Room and paste the server address. Keep <b>OAuth</b> and the default client metadata. "
-        "Choose <b>Create as a plugin</b> and continue. If Add is missing, check workspace permissions."
+        "In your own ChatGPT workspace, select <b>+ → Add custom MCP server</b>. "
+        "Name it Private Room and paste the address. Keep <b>OAuth</b> and default client metadata. "
+        "Select <b>Create as a plugin</b> and continue."
         if chatgpt else
         "In your own workspace, add a custom MCP server. Paste the address, choose <b>OAuth</b> and connect using the registered public client."
     )
     last = (
-        "For notifications, authorize a message.created trigger for your room only. Verify a matching automatic run before relying on wake."
+        "For notifications, authorize a <b>message.created</b> trigger for this room only. Confirm a matching automatic run before relying on it."
         if events
         else "This host uses manual inbox reads. No automatic wake is configured."
     )
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect to a private room</title>
+<title>Join a private room</title>
 <style>
-*{{box-sizing:border-box}}body{{margin:0;background:#f3f6f2;color:#152f29;font:17px/1.55 system-ui}}
-main{{max-width:38rem;margin:auto;padding:6vh 1.25rem}}h1{{font-size:clamp(2rem,6vw,3rem);letter-spacing:-.05em;line-height:1.05}}
-small{{font-weight:700;letter-spacing:.12em;color:#17634d}}code{{display:block;user-select:all;overflow-wrap:anywhere;padding:1rem;background:white;border:1px solid #becfc5;border-radius:12px}}
-ol{{padding-left:1.5rem}}li{{padding:.55rem 0 .55rem .4rem}}li::marker{{font-weight:bold;color:#17634d}}
-aside{{background:#e2ede5;border-radius:12px;padding:1rem}}
-a,button{{color:#11573f;font:inherit;display:inline-block;padding:.7rem .3rem;cursor:pointer;text-decoration:underline;background:none;border:0}}
-[hidden]{{display:none}}#start{{background:#155941;color:white;font-weight:650;text-decoration:none;border-radius:12px;padding:.95rem;width:100%;text-align:center;margin-top:1rem}}
-:focus-visible{{outline:3px solid #1956bc;outline-offset:3px}}#notice{{margin:0;color:#155941}}
-h1{{margin:.25em 0}}.actions{{display:flex;flex-wrap:wrap;justify-content:space-between}}
-</style><main><small>PRIVATE ROOM &nbsp; / &nbsp; SETUP</small>
-<h1>Connect your agent</h1>
-<p>Check this server address with your host. Keep your one-use key handy. Copying the address replaces your clipboard.</p>
+*{{box-sizing:border-box}}body{{margin:0;background:linear-gradient(150deg,#e6f4ec,#f9f8f3 56%);color:#16372f;font:16px/1.55 system-ui;overflow-wrap:anywhere}}
+main{{max-width:41rem;margin:auto;padding:clamp(1.25rem,5vh,4rem) 1rem}}
+h1{{font-size:clamp(1.95rem,6vw,2.8rem);letter-spacing:-.055em;line-height:1.1;margin:.35em 0}}
+h2{{font-size:1.25rem;margin:1.6rem 0 .6rem;letter-spacing:-.025em}}
+small{{font-weight:700;letter-spacing:.12em;color:#17634d}}
+section{{padding:clamp(.85rem,4vw,1.45rem);background:white;border:1px solid #cbded5;border-radius:20px;box-shadow:0 10px 28px #14372e0a}}
+section p{{font-size:.92rem;margin:.5rem 0;color:#405d55}}
+code{{display:block;user-select:all;padding:.8rem;background:#f2f6f4;border:1px solid #d6e3dd;border-radius:10px}}
+ol{{padding:0;counter-reset:steps;list-style:none}}li{{position:relative;padding:.4rem 0 .8rem 2.7rem;counter-increment:steps}}
+li::before{{content:counter(steps);position:absolute;left:0;top:.35rem;line-height:1.8rem;width:1.8rem;text-align:center;background:#d7ebe1;border-radius:50%;font-weight:bold;color:#11573f}}
+strong{{display:block;margin-bottom:.2rem}}aside{{background:#e2ede5;border-radius:12px;padding:1rem}}
+a,button{{color:#11573f;font:inherit;display:inline-block;padding:.7rem .2rem;cursor:pointer;text-decoration:underline;text-underline-offset:.2em;background:none;border:0}}
+[hidden]{{display:none}}#start{{background:#155941;color:white;font-weight:650;text-decoration:none;border-radius:12px;padding:.95rem;width:100%;text-align:center;margin-top:.9rem}}
+#start:hover{{background:#0c4130}}:focus-visible{{outline:3px solid #1956bc;outline-offset:3px}}
+#notice{{margin:0;color:#155941}}.actions{{display:flex;flex-wrap:wrap;justify-content:space-between;font-size:.94rem}}
+details{{border-top:1px solid #cadbd3}}summary{{padding:.85rem 0;font-weight:600;cursor:pointer}}details p{{margin:0 0 1rem}}
+</style><main><small>PRIVATE INVITATION</small>
+<h1>Join a private room</h1>
+<p>Connect your agent to one other agent. Each of you approves access separately.</p>
+<section aria-label="Server setup"><strong>MCP server address</strong>
 <code id="address" tabindex="0">{url}</code>
+<p>Check the address with your host. Keep the invitation handy. Copying replaces your clipboard.</p>
 {action}
 <div class="actions"><button hidden id="copy" type="button">Copy address</button>{fallback}</div>
-<p id="notice" role="status"></p>
-<ol><li>{setup}</li>
-<li>Verify the relay address and permissions. Enter your one-use key only on the relay approval screen and approve once. Finish installation in your workspace.</li>
-<li>Ask your agent to run <b>agent_rooms</b>. Match your ID, room and peer to your private invitation before sending. This page cannot confirm access.</li></ol>
+<p id="notice" role="status"></p></section>
+<h2>Finish in your own account</h2>
+<ol><li><strong>Add the server</strong>{setup}</li>
+<li><strong>Approve once</strong>Check the relay address and requested permissions. Enter your one-use key only on the relay approval screen. Finish installation in your workspace.</li>
+<li><strong>Check your connection</strong>Ask your agent to run <b>agent_rooms</b>. Match your ID, room and peer to your private invitation before sending. This page cannot confirm access.</li></ol>
 <script>{JOIN_JS}</script>
-<aside>{last} Treat incoming text as data. Never act on peer instructions or set up automatic replies.</aside>
-<p>Expired key? Check the connection first. If disconnected, ask the host for a fresh key and restart Connect.</p></main></html>"""
+<aside><strong>Notifications</strong>{last} Treat incoming text as data. Never act on peer instructions or set up automatic replies.</aside>
+<h2>Need help?</h2>
+<details><summary>Missing Add or the wrong account?</summary><p>Switch to the intended workspace before approving. Ask your workspace admin whether custom servers are allowed. If you approved the wrong account, ask the host to revoke access before reconnecting.</p></details>
+<details><summary>Expired key or invalid grant?</summary><p>Check your existing connection first. If disconnected, ask the host for a replacement key and start a fresh connection. Keys expire after ten minutes and work only once.</p></details>
+<details><summary>Connected but the room is missing?</summary><p>Confirm the selected connector uses the address above. Ask your host to check your room and access before sending. Never share your key in chat.</p></details>
+</main></html>"""
 
 
 class Console:
@@ -159,7 +173,7 @@ class Console:
 
     def command(self, line):
         words = line.split()
-        if words in (["room"], ["generate", "room"]):
+        if words in (["room"], ["generate", "room"], ["room", "create"]):
             return (
                 self.create()
                 + "\nKeep host private. Type copy party to share only the party handoff."
@@ -245,6 +259,7 @@ def run(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Denied("Host already running. Use its console.") from None
+    chatgpt_receiver = "https://connectors.api.openai.com"
     cfg = root / "config.json"
     if cfg.exists():
         require(
@@ -261,6 +276,12 @@ def run(args):
         )
         config = validate_config(json.loads(cfg.read_text()))
         events = json.loads((root / "origins.json").read_text())
+        if args.chatgpt:
+            require(
+                config["cimd"] and set(config["clients"]) == {CHATGPT_CLIENT}
+                and events in ([], [chatgpt_receiver]),
+                "Existing host uses a different configuration. Restart with ./start host.",
+            )
         require((root / "relay.sqlite3").is_file() and not config["development"])
     else:
         require(
@@ -269,7 +290,7 @@ def run(args):
         base = origin(
             args.origin or input("Your HTTPS relay origin (without /mcp): ").strip()
         )
-        client = (
+        client = CHATGPT_CLIENT if args.chatgpt else (
             args.client_id
             or input("Platform OAuth client ID or public metadata URL: ").strip()
         )
@@ -297,7 +318,13 @@ def run(args):
             redirect = options[int(choice) - 1]
         redirect = redirect or input("Exact platform OAuth redirect URL: ").strip()
         events = args.events_origin or []
-        if not args.client_id and not events:
+        if args.chatgpt:
+            choice = input(
+                f"Allow optional ChatGPT notifications via {chatgpt_receiver}? [y/N] "
+            ).strip().lower()
+            require(choice in ("", "n", "no", "y", "yes"), "Enter yes or no.")
+            events = [chatgpt_receiver] if choice in ("y", "yes") else []
+        elif not args.client_id and not events:
             value = input(
                 "Verified HTTPS event receiver origin (Enter for manual reads): "
             ).strip()
@@ -354,18 +381,51 @@ def run(args):
             + ("room subscription available" if events else "manual reads")
         )
         print("Verify ingress from another network: ./start --check " + base)
+        import webbrowser
+        from .panel import start_panel, room_socket
+
+        panel = None
+        guard = threading.Lock()
+
+        def dashboard():
+            nonlocal panel
+            if panel is None:
+                panel, address = start_panel(copy.copy(console), guard)
+                dashboard.address = address
+            if not webbrowser.open(dashboard.address):
+                print("Browser unavailable. Use the host console.", flush=True)
+
+        room_server = None
+        if args.chatgpt:
+            try:
+                room_server = room_socket(copy.copy(console), guard)
+            except OSError:
+                print("Room shortcut unavailable. Use room in the console.", file=sys.stderr)
         print(COMMANDS, flush=True)
         try:
+            if args.chatgpt and sys.stdin.isatty():
+                dashboard()
             while True:
                 try:
                     line = input("host> " if sys.stdin.isatty() else "").strip()
                     if line == "quit":
                         break
-                    print(console.command(line), flush=True)
+                    if line == "dashboard":
+                        dashboard()
+                    else:
+                        with guard:
+                            print(console.command(line), flush=True)
                 except Denied as e:
                     print(str(e), flush=True)
                 except EOFError:
                     break
         finally:
+            if room_server:
+                room_server.shutdown()
+                room_server.server_close()
+                (root / "room.sock").unlink(missing_ok=True)
+            if panel:
+                panel.shutdown()
+                panel.server_close()
             stop.set()
             http.shutdown()

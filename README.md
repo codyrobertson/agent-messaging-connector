@@ -12,7 +12,30 @@ This package neither connects to nor migrates an existing service.
 
 ## Start a host and invite one person
 
-On a Mac or Linux host with Python 3.11+, run this from the checkout.
+For ChatGPT on Mac or Linux with Python 3.11+, run this from the checkout.
+
+```sh
+./clankernet start
+```
+
+Supply your dedicated HTTPS origin, select the redirect matching the platform registration
+and opt into notifications if wanted. Keep the host running. Publish only the printed
+relay port through your own HTTPS tunnel. Run the printed external check before sharing.
+The preset checks ChatGPT's public client metadata. Restart with the same command.
+
+The interactive preset opens a private browser dashboard. Type `dashboard` to reopen it.
+Never share its local URL or expose its port. Choose **Create room** or run
+`./clankernet room create` in a second terminal on the same host. Select that room in
+the dashboard. Copy each invitation separately on the host. Status refreshes every five
+seconds. To reconnect, check status first, replace an unused key or explicitly revoke an
+old connection before issuing a new key. Revoking removes that identity's access.
+
+After both owners authorize notifications, **Test connection** gives one prompt per
+direction. Agree before running each prompt. Recheck with the same button for receipts.
+It sends nothing by itself. Match the event ID with an idle recipient's automatic run
+to establish native wake. See [plugin distribution options](docs/DISTRIBUTION.md).
+
+For other platforms or a console without a browser, run
 
 ```sh
 ./start host

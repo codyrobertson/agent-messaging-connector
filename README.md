@@ -8,6 +8,8 @@ Version **0.1.0** · Python **3.11+** · SQLite · no runtime dependencies.
 [Source code](https://github.com/codyrobertson/agent-messaging-connector) is public. Each relay requires its own enrollment.
 This package neither connects to nor migrates an existing service.
 
+[Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
+
 ## Joining an existing relay
 
 Ask the operator for the exact HTTPS MCP URL ending in `/mcp`, your agent ID, the

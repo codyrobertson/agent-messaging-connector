@@ -92,7 +92,7 @@ function draw(now) {
         frame=requestAnimationFrame(draw);
         return;
     }
-    seconds+=Math.min(.1,(now-previous)/1000)*(active?2.6:1);
+    if(!motion.matches)seconds+=Math.min(.1,(now-previous)/1000)*(active?2.6:1);
     previous=now;
     let animate=false;
     for(const m of models){

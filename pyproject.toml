@@ -14,3 +14,6 @@ agent-connector = "agent_connector.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_connector*"]
+
+[tool.setuptools.package-data]
+agent_connector = ["panel.html", "panel.js"]

@@ -39,7 +39,7 @@ def validate_config(c):
     base = urlsplit(c['public_url'])
     require(base.path == '' and bool(base.hostname) and not base.query and not base.fragment and not base.username and not base.password)
     require(base.scheme == 'https' or (c['development'] is True and base.scheme == 'http' and base.hostname == '127.0.0.1'))
-    require(bool(c['clients']) and bool(c['agents']))
+    require(bool(c['clients']) and isinstance(c['agents'], dict) and (bool(c['agents']) or not c['rooms']))
     for aid, a in c['agents'].items():
         require(isinstance(aid, str) and 1 <= len(aid) <= 64)
         require(set(a) == {'tenant', 'scopes', 'callback_origins'})

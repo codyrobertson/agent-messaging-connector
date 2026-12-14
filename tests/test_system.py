@@ -220,7 +220,9 @@ class System(unittest.TestCase):
         self.start()
         self.assertEqual(self.call(amber,'agent_send',**args),sent)
         self.call(amber,'agent_send',ok=False,**{**args,'body':'Changed payload'})
-        self.assertTrue(activated.wait(8),'No inbound handler activation')
+        # Termination may precede persistence of the 503. In that case the
+        # interrupted worker's 30-second delivery lease must expire first.
+        self.assertTrue(activated.wait(38),'No inbound handler activation after lease expiry')
         self.assertEqual(len(handlers),1);self.assertGreaterEqual(len(attempts),2)
         self.assertEqual(len(set(attempts)),1)
         for _ in range(100):

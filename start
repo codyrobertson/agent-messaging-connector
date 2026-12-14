@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Run from any working directory. Uses only Python and the checked-out package."""
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11+ required. Install it and run python3 start again.")
+try:
+    import sqlite3
+    import ssl
+    from agent_connector.setup import main
+except ImportError:
+    sys.exit("Python needs SQLite, TLS and a complete connector checkout.")
+main()

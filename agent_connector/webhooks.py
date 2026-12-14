@@ -10,8 +10,7 @@ import time
 from urllib.parse import urlsplit
 from .core import Denied, canonical, require, signature
 
-def post(url, secret, subscription, event_id, payload, development=False):
-    p = urlsplit(url)
+def connection(p, development=False):
     local = development and p.scheme == 'http' and p.hostname == '127.0.0.1'
     require(local or p.scheme == 'https')
     port = p.port or (80 if local else 443)
@@ -22,6 +21,11 @@ def post(url, secret, subscription, event_id, payload, development=False):
     conn = cls(p.hostname,port,timeout=5,**({} if local else {'context':ssl.create_default_context()}))
     # DNS is validated once; pin the connection while retaining hostname TLS validation.
     conn._create_connection = lambda *args, **kwargs: socket.create_connection((addresses[0][4][0],port),timeout=5)
+    return conn
+
+def post(url, secret, subscription, event_id, payload, development=False):
+    p = urlsplit(url)
+    conn = connection(p, development)
     body = canonical(payload).encode()
     stamp = str(int(time.time()))
     try:

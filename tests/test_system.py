@@ -320,6 +320,7 @@ class System(unittest.TestCase):
             # Same reachable callback/key has a positive control; only room authorization differs.
             self.assertIn('error',self.rpc(amber,'events/subscribe',{**p,'arguments':{'room':'room-example-two'}}))
             self.assertIn('refreshBefore',sub)
+            self.assertEqual(self.rpc(blue,'events/subscribe',p)['result']['id'],sub['id'])
             self.send(amber,'room-example-one','agent-blue')
             count=0
             for _ in range(150):
@@ -329,6 +330,11 @@ class System(unittest.TestCase):
                     if count:break
                 time.sleep(.02)
             self.assertEqual(count,1)
+            p['delivery'].pop('secret')
+            for _ in range(2):
+                self.assertEqual(self.rpc(blue,'events/unsubscribe',p)['result'],{})
+            with sqlite3.connect(self.directory/'relay.sqlite3') as db:
+                self.assertEqual(db.execute('SELECT expires FROM subscriptions WHERE id=?',(sub['id'],)).fetchone()[0],0)
             self.assertEqual(self.rpc(blue,'events/unsubscribe',{'id':sub['id']})['result'],{})
         finally:
             process.terminate();process.wait(timeout=5)

@@ -182,7 +182,7 @@ def run(args):
         require(not args.pair, 'use_platform_connect')
         serve(args)
         return
-    require(not any((args.origin,args.client_id,args.redirect,args.events_origin)), 'shared_flag_required')
+    require(not any((args.origin,args.client_id,args.redirect,args.events_origin,args.cimd)), 'shared_flag_required')
     if args.pair:
         import runpy
         from urllib.parse import urlsplit
@@ -256,6 +256,7 @@ def main():
     parser.add_argument('--check',metavar='HTTPS_ORIGIN',help='Verify public TLS, discovery and control isolation without credentials')
     parser.add_argument('--shared',action='store_true',help='Create or restart the separate HTTPS proxy installation')
     parser.add_argument('--origin',help='Canonical HTTPS relay origin, first shared run only')
+    parser.add_argument('--cimd', action='store_true', help='Pin and verify the HTTPS client metadata URL supplied as client ID')
     parser.add_argument('--client-id',help='Registered platform client identifier')
     parser.add_argument('--redirect',help='Exact HTTPS OAuth redirect URI')
     parser.add_argument('--events-origin',action='append',help='Exact trusted HTTPS receiver origin, repeatable')

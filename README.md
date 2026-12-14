@@ -10,6 +10,13 @@ This package neither connects to nor migrates an existing service.
 
 [Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
 
+## Choose where the relay runs
+
+[Host on Railway](docs/RAILWAY.md) for an always-on, private two-owner trial.
+The operator supplies an isolated service and persistent volume. Guests only need
+the invitation and a supported ChatGPT account. Railway meters usage.
+For a host you run on your own machine, follow the steps below.
+
 ## Start a host and invite one person
 
 For ChatGPT on Mac or Linux with Python 3.11+, run this from the checkout.

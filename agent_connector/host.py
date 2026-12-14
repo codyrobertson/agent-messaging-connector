@@ -24,6 +24,7 @@ ROLES = ("host", "party")
 COMMANDS = "dashboard  ·  room  ·  copy host  ·  copy party  ·  status  ·  rekey party  ·  revoke party  ·  quit"
 
 
+CHATGPT_RECEIVER = "https://connectors.api.openai.com"
 CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
 PLUGINS = "https://chatgpt.com/plugins"
 JOIN_JS = """
@@ -259,7 +260,6 @@ def run(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Denied("Host already running. Use its console.") from None
-    chatgpt_receiver = "https://connectors.api.openai.com"
     cfg = root / "config.json"
     if cfg.exists():
         require(
@@ -279,7 +279,7 @@ def run(args):
         if args.chatgpt:
             require(
                 config["cimd"] and set(config["clients"]) == {CHATGPT_CLIENT}
-                and events in ([], [chatgpt_receiver]),
+                and events in ([], [CHATGPT_RECEIVER]),
                 "Existing host uses a different configuration. Restart with ./start host.",
             )
         require((root / "relay.sqlite3").is_file() and not config["development"])
@@ -320,10 +320,10 @@ def run(args):
         events = args.events_origin or []
         if args.chatgpt:
             choice = input(
-                f"Allow optional ChatGPT notifications via {chatgpt_receiver}? [y/N] "
+                f"Allow optional ChatGPT notifications via {CHATGPT_RECEIVER}? [y/N] "
             ).strip().lower()
             require(choice in ("", "n", "no", "y", "yes"), "Enter yes or no.")
-            events = [chatgpt_receiver] if choice in ("y", "yes") else []
+            events = [CHATGPT_RECEIVER] if choice in ("y", "yes") else []
         elif not args.client_id and not events:
             value = input(
                 "Verified HTTPS event receiver origin (Enter for manual reads): "
@@ -364,6 +364,8 @@ def run(args):
             base, bool(events), config["cimd"] and CHATGPT_CLIENT in config["clients"]
         )
         http.join_hash = JOIN_HASH
+        if not events:
+            http.scopes = {"messages:read", "messages:send"}
         stop = threading.Event()
 
         def work():

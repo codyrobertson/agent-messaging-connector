@@ -12,7 +12,35 @@ ALLOWED = {"room", "status", "test"} | {
 }
 
 
-def start_panel(console, lock=None):
+def perform(console, command, room, *, transfer=False):
+    if command not in ALLOWED:
+        raise ValueError
+    rooms = console.relay.config["rooms"]
+    if room and room not in rooms:
+        raise ValueError
+    if not room and command not in ("room", "status"):
+        raise ValueError
+    console.selected = room or next(iter(rooms), None)
+    notice = proof = ""
+    if command == "test":
+        from .proof import guide
+        proof = guide(console)
+    elif transfer and command.startswith("copy "):
+        role = int(command == "copy party")
+        if not console.pending(role):
+            raise Denied("Used or expired key. Check status before replacing.")
+    elif command != "status":
+        notice = console.command(command)
+    result = dict(room=console.selected or "", rooms=list(console.relay.config["rooms"]),
+                  status=console.command("status") if console.selected else "",
+                  notice=notice, proof=proof,
+                  join=console.relay.config["public_url"] + "/join")
+    if transfer and command.startswith("copy "):
+        result["handoff"] = console.path(role).read_text()
+    return result
+
+
+def start_panel(console=None, lock=None, *, remote=None):
     lock = lock or threading.Lock()
     token = secrets.token_urlsafe(32)
 
@@ -60,22 +88,10 @@ def start_panel(console, lock=None):
                 if command not in ALLOWED:
                     raise ValueError
                 with lock:
-                    rooms = console.relay.config["rooms"]
-                    if room and room not in rooms:
-                        raise ValueError
-                    if not room and command not in ("room", "status"):
-                        raise ValueError
-                    console.selected = room or next(iter(rooms), None)
-                    notice = proof = ""
-                    if command == "test":
-                        from .proof import guide
-                        proof = guide(console)
-                    elif command != "status":
-                        notice = console.command(command)
-                    result = dict(room=console.selected or "", rooms=list(console.relay.config["rooms"]),
-                                  status=console.command("status") if console.selected else "",
-                                  notice=notice, proof=proof,
-                                  join=console.relay.config["public_url"] + "/join")
+                    if remote:
+                        result = remote(command, room)
+                    else:
+                        result = perform(console, command, room)
             except Denied as exc:
                 return self.reply(400, {"notice": str(exc)})
             except (ValueError, KeyError, TypeError, RecursionError):

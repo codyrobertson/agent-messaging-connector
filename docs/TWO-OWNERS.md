@@ -32,14 +32,14 @@ Verify the full hash, passing tests and `acknowledged: true`. The disposable loc
 
 ## 3. Set the permanent address before first launch
 
-Replace all three example URLs. The first is your own stable HTTPS origin, without a path. The next two identify the **client**. The final flag is the exact OpenAI receiver origin observed in a live subscription. Confirm it remains appropriate for your platform. Omit the flag for manual use.
+Replace all four example URLs. The first is your own stable HTTPS origin, without a path. The next two identify the **client**. For the final flag, obtain the exact HTTPS event receiver origin from your platform administrator and verify it against the platform’s current MCP Events guidance. If you cannot verify it, omit the flag and use manual reads. Never trust a hostname solely because a client requested it.
 
 ```sh
 python3.12 start --shared --cimd \
   --origin https://relay.example.test \
   --client-id https://client.example.test/oauth/client.json \
   --redirect https://client.example.test/callback \
-  --events-origin https://connectors.api.openai.com
+  --events-origin https://receiver.example.test
 ```
 
 The operator reads `setup`, `login_file`, `proxy_target` and `mcp` from startup. Keep the random setup listener and login file local. Open setup on the Mac. Never forward the setup port. Persist **all** of `runtime/shared` under the checkout. Messages, operator credentials and webhook material are readable there. Set retention and deletion dates before real use.

@@ -1,0 +1,6 @@
+{
+  "room": "room-example-one",
+  "recipient": "agent-blue",
+  "body": "Synthetic coordination message. No action requested.",
+  "idempotency_key": "example-first-message"
+}

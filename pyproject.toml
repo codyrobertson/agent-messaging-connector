@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-messaging-connector"
+version = "0.1.0"
+description = "Explicit-membership MCP messaging with browser enrollment and durable signed webhooks"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agent-connector = "agent_connector.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_connector*"]

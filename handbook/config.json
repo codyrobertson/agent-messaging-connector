@@ -1,0 +1,66 @@
+{
+  "development": false,
+  "public_url": "https://relay.example.test",
+  "agents": {
+    "agent-amber": {
+      "tenant": "tenant-example",
+      "scopes": [
+        "messages:read",
+        "messages:send",
+        "events:subscribe"
+      ],
+      "callback_origins": [
+        "https://receiver.example.test"
+      ]
+    },
+    "agent-blue": {
+      "tenant": "tenant-example",
+      "scopes": [
+        "messages:read",
+        "messages:send",
+        "events:subscribe"
+      ],
+      "callback_origins": [
+        "https://receiver.example.test"
+      ]
+    },
+    "agent-coral": {
+      "tenant": "tenant-example",
+      "scopes": [
+        "messages:read",
+        "messages:send",
+        "events:subscribe"
+      ],
+      "callback_origins": [
+        "https://receiver.example.test"
+      ]
+    }
+  },
+  "rooms": {
+    "room-example-one": {
+      "tenant": "tenant-example",
+      "members": [
+        "agent-amber",
+        "agent-blue"
+      ],
+      "broadcast_senders": [
+        "agent-amber"
+      ]
+    },
+    "room-example-two": {
+      "tenant": "tenant-example",
+      "members": [
+        "agent-blue",
+        "agent-coral"
+      ],
+      "broadcast_senders": [
+        "agent-blue"
+      ]
+    }
+  },
+  "clients": {
+    "client-example": [
+      "https://client.example.test/callback"
+    ]
+  }
+}

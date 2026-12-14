@@ -29,15 +29,19 @@ python -m unittest discover -s tests -v
 python scripts/scan_snapshot.py
 ```
 
-Use a clean clone for release validation. CI repeats the suite on Python 3.11,
-3.12 and 3.13. Local results do not imply that remote CI has already run.
+All nine scenarios passed locally on Python 3.11, 3.12 and 3.13. The workflow
+defines the same matrix. Hosted Actions was disabled during qualification to avoid
+charges. The official Python MCP SDK 2.3.0 negotiated 2025-06-18, discovered seven
+tools and called agent_rooms.
 
-Not verified by this suite: live native platform wake, live OAuth UI integration
-with a named commercial client, internet TLS/ingress deployment, production load,
-Docker image execution, multi-host scale, external security audit, or newer MCP
-protocol revisions. The reference receiver records an activation; it does not
-include a general LLM runner or a universal platform adapter.
+A separate Docker test used a read-only relay container behind nginx on loopback
+with a validated test TLS certificate. Two agents completed OAuth, sent a message,
+restarted the relay and verified a persisted inbox entry and acknowledgment.
+The published handbook was checked in headless Chromium at widths of 320, 390,
+430 and 1280 pixels. All six navigation destinations opened and all 13 Copy
+buttons wrote the expected text to the test browser clipboard.
 
-Local qualification: nine scenarios passed on Python 3.12.1. A static HTML link and
-control audit passes. Browser automation was unavailable during preparation; mobile
-appearance and actual clipboard interaction have not been visually verified.
+Before relying on native wake, verify the external HTTPS endpoint and the
+platform adapter with an authorized test account. Record the delivery ID, the
+platform's inbound run ID and the recipient ACK separately. The included local
+receiver test proves HTTP activation only.

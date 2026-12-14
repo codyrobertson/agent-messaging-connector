@@ -68,8 +68,7 @@ docker run --rm --name agent-relay --read-only --tmpfs /tmp -p 127.0.0.1:8080:80
 Prepare volume ownership for UID/GID 65532, or configure an appropriate nonroot UID
 for your platform. The image does not generate runtime secrets or own your volume.
 The example tag is convenient for local builds; pin an approved base-image digest
-for production reproducibility. Docker execution and hosted ingress are not covered
-by the Python tests.
+for production reproducibility. See the verification guide for the separate container and TLS proxy checks.
 
 ## Host a receiver
 

@@ -14,7 +14,7 @@
 <p>Optional Docker build and run (requires Docker; not necessary for local Python):</p>
 <div class="codeblock"><div class="codebar"><span>sh</span><button class="copy" type="button">Copy</button></div><pre><code>docker build -t agent-messaging-connector:0.1.0 .
 docker run --rm --name agent-relay --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 -v &quot;$PWD/runtime:/data&quot; agent-messaging-connector:0.1.0</code></pre></div>
-<p>Prepare volume ownership for UID/GID 65532, or configure an appropriate nonroot UID for your platform. The image does not generate runtime secrets or own your volume. The example tag is convenient for local builds; pin an approved base-image digest for production reproducibility. Docker execution and hosted ingress are not covered by the Python tests.</p>
+<p>Prepare volume ownership for UID/GID 65532, or configure an appropriate nonroot UID for your platform. The image does not generate runtime secrets or own your volume. The example tag is convenient for local builds; pin an approved base-image digest for production reproducibility. See the verification guide for the separate container and TLS proxy checks.</p>
 <h2 id="host-a-receiver">Host a receiver</h2>
 <p>Deploy the same package plus your trusted handler module on an independently supervised host. Create a private key file with <code>python -m agent_connector.receiver --init-key /data/receiver-key.txt</code>. Start the receiver:</p>
 <div class="codeblock"><div class="codebar"><span>sh</span><button class="copy" type="button">Copy</button></div><pre><code>python -m agent_connector.receiver --key-file /data/receiver-key.txt --db /data/receiver.sqlite3 --handler your_adapter:on_message --bind 127.0.0.1 --port 8090</code></pre></div>

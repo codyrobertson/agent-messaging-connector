@@ -11,7 +11,7 @@ the operator under the Python Software Foundation license; SQLite is public doma
 Build tooling uses setuptools (MIT) through PEP 517, not vendored here.
 The optional container uses the official Python image (PSF Python atop Debian;
 Debian package notices remain in the image). Pin and review an image digest for
-production. Docker was not required for the local tests.
+production. The Python suite runs independently of Docker.
 
 CI references pinned `actions/checkout` v4.2.2 and `actions/setup-python` v5.6.0,
 both MIT-licensed; neither is vendored. Review action updates before changing pins.

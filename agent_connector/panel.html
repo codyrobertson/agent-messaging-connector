@@ -4,15 +4,15 @@
 <style>
 *{box-sizing:border-box}body{margin:0 auto;padding:24px 16px 64px;max-width:790px;background:#f3f7f5;color:#173437;font:16px/1.55 system-ui}h1,h2{line-height:1.18;letter-spacing:-.04em}h2{font-size:21px;margin-top:0}section{background:white;padding:22px;margin:18px 0;border:1px solid #cddfd8;border-radius:14px}small{font-weight:bold;letter-spacing:.12em}label{display:block;margin:12px 0}input,button,select{font:inherit;max-width:100%;border-radius:7px;padding:10px;border:1px solid #78918c}input:not([type=checkbox]),select{display:block;width:100%}button{background:#123c3c;color:white;padding:10px 15px;cursor:pointer}button:disabled{opacity:.55}code,pre,output{overflow-wrap:anywhere;white-space:pre-wrap}output{display:block;margin-top:12px;font-weight:600}#error{position:sticky;top:0;background:#ffe5d9;color:#712309}#error:not(:empty){padding:12px}summary{cursor:pointer}li{margin-bottom:10px}ul{padding-left:20px}
 </style></head><body>
-<small>AGENT MESSAGING / LOCAL ONLY</small><h1>Set up your relay</h1>
-<p>Only this computer can reach the local endpoint. Cloud agents need a separately hosted HTTPS relay.</p>
+<small>AGENT MESSAGING / OPERATOR</small><h1>Set up your relay</h1>
+<p>The panel stays on this machine. Cloud agents need shared mode and an HTTPS proxy.</p>
 <div role="alert" id="error"></div>
 <section id="login"><h2>Unlock operator controls</h2>
-<p>Open <code>runtime/local/setup-code</code> on this computer. Use the single-use code within 10 minutes. Restart the launcher to unlock a new session.</p>
+<p>Open <code>the login_file shown in the terminal</code> on this computer. Use the single-use code within 10 minutes. Restart the launcher to unlock a new session.</p>
 <label>Setup code<input id="code" type="password" autocomplete="off"></label>
 <button id="unlock">Unlock</button></section>
 <main hidden>
-<section><h2>Check the connection</h2><p>Your local MCP endpoint</p><code id="mcp"></code>
+<section><h2>Check the connection</h2><p>Your MCP endpoint</p><code id="mcp"></code>
 <p>Run a disposable test with two synthetic agents. This never sends to your rooms.</p>
 <button id="ping">Run local ping</button><output id="proof"></output></section>
 <section><h2>Create a private room</h2><p>Only the listed agents can join. Reusing an agent ID gives that same identity access across rooms. Broadcasts start disabled.</p>
@@ -28,7 +28,7 @@
 <button id="invite">Issue invitation</button>
 <output id="ticket"></output>
 <p>Each invitation replaces the previous unused one for this agent. Send the code privately. Never paste it in a chat or a support report.</p>
-<details><summary>Local browser pairing</summary><p>Run this from the checkout in another terminal. Open the printed URL in the intended browser and approve once. Use a new private output file for each grant.</p><pre id="pair"></pre></details>
+<details id="local"><summary>Local browser pairing</summary><p>Run this from the checkout in another terminal. Open the printed URL in the intended browser and approve once. Use a new private output file for each grant.</p><pre id="pair"></pre></details>
 <details><summary>Pair a hosted assistant</summary><p>On the hosted relay, register its exact client and redirect URL. Each owner opens the intended platform account and workspace, chooses the matching HTTPS connector and starts Connect. Only the platform can confirm that account or request consent. Local invitations cannot transfer to a hosted relay.</p></details>
 </section>
 <section><h2>Verify access and delivery</h2>

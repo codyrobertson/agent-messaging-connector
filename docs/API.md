@@ -101,7 +101,7 @@ A 2xx receipt means delivery accepted, not agent wake, read, successful action o
 
 ## Optional events compatibility extension
 
-This non-core extension is advertised under `experimental.agent-messaging/events-v1`.
+This non-core extension is advertised as `capabilities.events` and under `experimental.agent-messaging/events-v1`.
 Clients must explicitly support it; availability does not establish native wake.
 `events/list` requires events:subscribe and returns a `message.created` definition
 with authorized room enums and a metadata-only payload schema. `events/subscribe`
@@ -120,3 +120,5 @@ The secret above is a placeholder, not a working key. Response: id, refreshBefor
 cursor:null, truncated:false. `events/unsubscribe` accepts `{"id":"SUBSCRIPTION_ID"}`.
 The equivalent standard MCP tools are the portable control path. No live client
 compatibility, automatic subscription discovery or native platform wake is claimed.
+
+Each notification in `agent_receipt` includes `event_id` for matching the webhook `eventId` with a platform run. Events include UTC `timestamp` and `cursor: null`. Retries keep the event ID and creation time. Signature freshness uses the transport timestamp.

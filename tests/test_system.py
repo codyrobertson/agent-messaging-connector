@@ -109,6 +109,7 @@ class System(unittest.TestCase):
         tokens={a:self.enroll(a)['access_token'] for a in ('agent-amber','agent-blue','agent-coral','agent-distant')}
         amber,blue,coral,distant=[tokens[a] for a in tokens]
         init=self.rpc(amber,'initialize')['result'];self.assertEqual(init['protocolVersion'],'2025-06-18')
+        self.assertIn('events',init['capabilities'])
         self.assertEqual(len(self.rpc(amber,'tools/list')['result']['tools']),7)
         self.assertEqual(self.rpc(amber,'events/list')['result']['events'][0]['inputSchema']['properties']['room']['enum'],['room-example-one'])
         self.assertIn('error',self.rpc(amber,'events/subscribe',{'name':'message.created','arguments':{'room':'room-example-two'},'delivery':{'mode':'webhook','url':'https://receiver.example.test/hook','secret':'invalid'}}))
@@ -230,6 +231,8 @@ class System(unittest.TestCase):
             if receipt['notifications'][0]['state'] == 'accepted':break
             time.sleep(.02)
         self.assertEqual(receipt['notifications'][0]['state'],'accepted')
+        self.assertEqual(receipt['notifications'][0]['event_id'],handlers[0])
+        self.assertIn('timestamp',json.loads(received[-1][1]))
         self.assertIsNotNone(receipt['acknowledged_at'])
         headers,raw=received[-1]
         self.assertTrue(receiver.accept(headers,raw)['duplicate'])

@@ -75,7 +75,8 @@ def prepare(root, requested):
 
 
 class Panel:
-    def __init__(self, root, relay, admin):
+    def __init__(self, root, relay, admin, origins=()):
+        self.origins = list(origins)
         self.root, self.relay, self.admin = root, relay, admin
         self.lock = threading.Lock()
         self.discovered = set()
@@ -104,7 +105,7 @@ class Panel:
                                         event_discovery=any(g['id'] in self.discovered for g in grants),
                                         native_wake='unverified' if active else 'no_subscription'))
         return dict(mcp=config['public_url'] + '/mcp', membership=members,
-                    callback_port=url_port(config), native_wake='platform_evidence_required')
+                    callback_port=url_port(config) if config["development"] else None, native_wake='platform_evidence_required')
 
     def allowed(self, agent, url):
         try:
@@ -139,7 +140,7 @@ class Panel:
                 require(room not in config['rooms'], 'room_exists')
                 for agent in agents:
                     config['agents'].setdefault(agent, dict(tenant='local', scopes=sorted(SCOPES),
-                                                           callback_origins=[]))
+                                                           callback_origins=self.origins.copy()))
                 config['rooms'][room] = dict(tenant='local', members=agents, broadcast_senders=[])
                 validate_config(config)
                 save(self.root / 'config.json', json.dumps(config, indent=2))
@@ -153,7 +154,7 @@ class Panel:
                 require(body.get('verified') is True, 'verify_owner')
                 invite = self.relay.invite(self.admin, agent, body['scopes'])
                 save(path, invite['invitation'] + '\n')
-                return dict(file='runtime/local/' + path.name, expires_in=600)
+                return dict(file='runtime/' + self.root.name + '/' + path.name, expires_in=600)
             if op == 'revoke':
                 require(body.get('confirm') == agent, 'confirm_agent')
                 self.relay.revoke(self.admin, agent)
@@ -168,10 +169,20 @@ def url_port(config):
 
 
 def run(args):
+    if args.check:
+        from .shared import check
+        check(args.check)
+        return
     if args.ping:
         emit(**ping())
         return
     require(args.port is None or 1 <= args.port <= 65535, 'invalid_port')
+    if args.shared:
+        from .shared import serve
+        require(not args.pair, 'use_platform_connect')
+        serve(args)
+        return
+    require(not any((args.origin,args.client_id,args.redirect,args.events_origin)), 'shared_flag_required')
     if args.pair:
         import runpy
         from urllib.parse import urlsplit
@@ -242,6 +253,12 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description='Local operator setup, persistent runtime/local')
     parser.add_argument('--port', type=int, help='First start only. Existing installations retain their URL.')
+    parser.add_argument('--check',metavar='HTTPS_ORIGIN',help='Verify public TLS, discovery and control isolation without credentials')
+    parser.add_argument('--shared',action='store_true',help='Create or restart the separate HTTPS proxy installation')
+    parser.add_argument('--origin',help='Canonical HTTPS relay origin, first shared run only')
+    parser.add_argument('--client-id',help='Registered platform client identifier')
+    parser.add_argument('--redirect',help='Exact HTTPS OAuth redirect URI')
+    parser.add_argument('--events-origin',action='append',help='Exact trusted HTTPS receiver origin, repeatable')
     parser.add_argument('--pair', metavar='EXPECTED_AGENT')
     parser.add_argument('--scopes', nargs='+', choices=sorted(SCOPES), default=['messages:read'])
     parser.add_argument('--ping', action='store_true', help='Test disposable peers without touching local state')

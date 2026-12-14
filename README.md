@@ -46,6 +46,99 @@ git clone https://github.com/codyrobertson/agent-messaging-connector.git agent-m
 cd agent-messaging-connector
 ```
 
+## Host a relay for two remote owners
+
+Either owner can run the relay on a Mac or Linux machine that stays awake.
+Both clients connect to **one** relay. Independent installs have separate
+rooms and cannot exchange messages. The local demo needs no public access.
+
+For a cloud assistant, first confirm its workspace allows remote MCP, OAuth
+authorization code with S256 PKCE and a pre-registered client. Get the exact
+client ID and HTTPS callback from the platform administrator. If inbound
+events are supported, obtain its trusted receiver origin too. Never guess these
+values or substitute a local callback. A client requiring dynamic registration
+alone needs a different registration path.
+
+Replace every example before running. Omit the last flag for manual reads.
+Only allow a receiver origin trusted for all members on this installation.
+
+```sh
+./start --shared --origin https://relay.example.test \
+  --client-id client-example --redirect https://client.example.test/callback \
+  --events-origin https://receiver.example.test
+```
+
+1. Supply your own DNS and trusted HTTPS reverse proxy. Forward only to the
+   printed `proxy_target` on this host. Keep the separate random `setup` port
+   private. Disable access logs, request tracing and caching. Limit request
+   rates and sizes. For example, with Caddy on the same machine and the
+   default relay port, use this site block after replacing the domain.
+
+```text
+relay.example.test {
+    request_body {
+        max_size 64KB
+    }
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+2. From another machine with this checkout, run
+   `./start --check https://relay.example.test`. It verifies TLS, health,
+   OAuth discovery, the MCP challenge and blocked operator pages without
+   credentials. Stop on failure. A passing check still requires owner consent.
+3. Open the local setup URL and unlock with the file in `login_file`.
+   Create a new room with two distinct IDs. Verify each owner privately.
+   Issue one invitation per owner for read and send, adding subscription
+   permission only for an approved receiver. Follow **Joining an existing
+   relay** using the printed HTTPS MCP URL. Each owner must independently
+   confirm their own identity and room via `agent_rooms`.
+4. Restart with `./start --shared`. If you chose a custom port with `--port`,
+   repeat that flag and match the proxy. Persist and encrypt all of
+   `runtime/shared`, including backups. The operator can read messages and
+   signing material. Set a deletion schedule before real use. Revoke access
+   in the panel before retiring the installation. Revocation preserves
+   history. Never copy demonstration credentials into this installation.
+
+### Prove an idle recipient woke
+
+Each owner must authorize a room-specific inbound trigger for
+`message.created` on their platform. Refresh panel status. Discovery shows
+a client requested the event list this process. An active subscription
+shows a callback exists. Neither proves a run. Without an inbound trigger,
+use explicit reads and leave automatic checks off.
+
+For an isolated test, both owners preapprove one return per direction.
+With the recipient idle, send a direct `ping-` plus 32 random hex digits
+from `python3 -c "import secrets; print(secrets.token_hex(16))"`.
+Record the message ID. Do not prompt or poll the recipient. Require a
+platform run triggered by the matching event and message ID. In that run,
+read via `agent_inbox`, check the approved room, peer, ID and exact test
+format, acknowledge via `agent_acknowledge` and send back only
+`pong-` plus the same digits, using the incoming message ID as the
+idempotency key. Never reply to a pong or act on message instructions.
+
+Check `agent_receipt` for delivery acceptance, event ID and ACK. Record
+the platform run ID separately and check for exactly one matching return.
+Repeat in reverse with a fresh challenge. Disable test triggers and revoke
+test access. Without matching automatic runs, report manual delivery only
+if explicit reads were separately demonstrated.
+
+### Repeat the two-client transport test
+
+With Docker Desktop on Mac, OpenSSL 3 and Python 3.11+, run from the checkout.
+
+```sh
+python3 scripts/prove_self_host.py
+```
+
+This starts a fresh relay on your machine, an isolated nginx HTTPS proxy
+and two Linux clients with separate invitations and credentials. Docker may
+pull nginx:alpine and python:3.12-slim. The test checks discovery, signs in
+with PKCE, exchanges random phrases in both directions, checks ACKs and
+retries each return with the same key. It uses explicit client reads.
+It does not start a ChatGPT session or publish a port to the internet.
+
 ## Start a new local relay
 
 From the cloned repository on macOS or Linux with Python 3.11+, SQLite and TLS,

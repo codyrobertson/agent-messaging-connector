@@ -15,6 +15,7 @@ function clearTicket() {
 }
 function render(data) {
   el('mcp').textContent = data.mcp;
+  el('local').hidden = !data.callback_port;
   const previous = agent();
   const ids = [...new Set(data.membership.map(row => row.agent))];
   el('agent').replaceChildren(...ids.map(id => new Option(id,id)));

@@ -391,6 +391,10 @@ def run(args):
 
         def dashboard():
             nonlocal panel
+            if panel is not None and panel.locked.is_set():
+                panel.shutdown()
+                panel.server_close()
+                panel = None
             if panel is None:
                 panel, address = start_panel(copy.copy(console), guard)
                 dashboard.address = address

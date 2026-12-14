@@ -19,6 +19,9 @@ for name in filter(None,files):
     except UnicodeDecodeError:
         errors.append((name,'unreviewed binary'));continue
     if any(re.search(pattern,text) for pattern in patterns):errors.append((name,'credential-like literal'))
+    if name == "agent_connector/three.js":
+        # Namespace used by createElementNS. No network request.
+        text = text.replace("http:" "//www.w3.org/1999/xhtml", "")
     if name == "agent_connector/host.py":
         # Only these exact, public platform constants. Keep scanning all other URLs.
         text = re.sub(r'^PLUGINS = "https[:]//chatgpt\.com/plugins"$', '', text, flags=re.M)

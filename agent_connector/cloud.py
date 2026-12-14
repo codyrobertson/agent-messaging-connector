@@ -1,6 +1,7 @@
 """Single-volume, one-replica HTTPS relay. No operator HTTP routes."""
 import fcntl
 import json
+import math
 import os
 import re
 import signal
@@ -68,13 +69,33 @@ def serve(env, root):
                 try:
                     data = json.loads(self.rfile.readline(2048))
                     require(data["origin"] == base, "Wrong relay origin.")
-                    with guard:
-                        result = perform(console, data["command"], data["room"], transfer=True)
+                    if data["command"] == "watch":
+                        # No room selection, secrets or action lock on this path.
+                        revision = data["revision"]
+                        timeout = data["timeout"]
+                        require(type(revision) is int and type(timeout) in (float, int)
+                                and math.isfinite(timeout), "Invalid watch request.")
+                        relay = console.relay
+                        with relay.changes:
+                            relay.changes.wait_for(
+                                lambda: stop.is_set() or relay.revision != revision,
+                                timeout=max(0, min(12, timeout)),
+                            )
+                            result = {"revision": relay.revision}
+                    else:
+                        names = data.get("names")
+                        require(names is None or isinstance(names, list), "Invalid names.")
+                        with guard:
+                            result = perform(console, data["command"], data["room"],
+                                             transfer=True, names=names)
                 except Denied as exc:
                     result = {"error": str(exc)}
                 except Exception:
                     result = {"error": "Check your room and operator command."}
-                self.wfile.write(json.dumps(result).encode() + b"\n")
+                try:
+                    self.wfile.write(json.dumps(result).encode() + b"\n")
+                except OSError:
+                    pass  # A disconnected operator must check status before retrying.
 
         def deliver():
             cleanup = 0
@@ -93,7 +114,7 @@ def serve(env, root):
                     stop.wait(2)
 
         worker = threading.Thread(target=deliver, daemon=True)
-        with socketserver.UnixStreamServer(str(control), Control) as ops, build_server(
+        with socketserver.ThreadingUnixStreamServer(str(control), Control) as ops, build_server(
                 console.relay, ("0.0.0.0", port), admin_enabled=False) as public:
             def ready():
                 with console.relay.db() as db:
@@ -114,6 +135,8 @@ def serve(env, root):
                 require(stop.is_set(), "worker_stopped")
             finally:
                 stop.set()
+                with console.relay.changes:
+                    console.relay.changes.notify_all()
                 ops.shutdown()
                 worker.join(timeout=3)
                 control.unlink(missing_ok=True)

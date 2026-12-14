@@ -1,13 +1,17 @@
 """Operator-only stream over an authenticated Railway SSH session."""
 import argparse
 import json
+import os
 import re
 import select
 import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import webbrowser
+from contextlib import contextmanager
 
 from .cloud_config import _public_domain
 from .core import Denied, require
@@ -21,7 +25,7 @@ def bridge(path="/data/host/control.sock"):
         if not line.endswith(b"\n"):
             raise SystemExit(1)
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(15)
+            conn.settimeout(17)  # A revision watch can wait up to 12 seconds.
             conn.connect(path)
             conn.sendall(line)
             reply = conn.makefile("rb").readline(65536)
@@ -55,6 +59,43 @@ def sanitized(result, command, room, origin):
     return result
 
 
+@contextmanager
+def channel(cmd):
+    """Serialize one request per persistent SSH stream. Never replay on failure."""
+    lock = threading.Lock()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        def request(payload):
+            line = json.dumps(payload).encode() + b"\n"
+            require(len(line) <= 2048, "Operator request too large.")
+            with lock:
+                try:
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+                    deadline = time.monotonic() + 22
+                    raw = bytearray()
+                    while not raw.endswith(b"\n"):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                            raise TimeoutError
+                        chunk = os.read(proc.stdout.fileno(), 65536 - len(raw))
+                        if not chunk:
+                            raise EOFError
+                        raw.extend(chunk)
+                    data = json.loads(raw)
+                    if not isinstance(data, dict):
+                        raise ValueError
+                    return data
+                except (OSError, ValueError, EOFError, RecursionError):
+                    proc.terminate()
+                    raise Denied("SSH interrupted. Reopen and check status before retrying.") from None
+
+        try:
+            yield request
+        finally:
+            proc.terminate()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Local control panel for a dedicated Railway relay")
     for arg in ("project", "environment", "service", "domain"):
@@ -64,34 +105,34 @@ def main():
     origin = "https://" + _public_domain(args.domain)
     cmd = ["railway", "ssh", "-p", args.project, "-e", args.environment, "-s", args.service,
            "--", "python", "-B", "-u", "-m", "agent_connector.remote"]
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as proc:
-        def call(command, room):
+    with channel(cmd) as actions:
+        def call(command, room, names=None):
             payload = dict(origin=origin, command=command, room=room)
-            try:
-                proc.stdin.write(json.dumps(payload).encode() + b"\n")
-                proc.stdin.flush()
-                if not select.select([proc.stdout], [], [], 20)[0]:
-                    raise TimeoutError
-                data = json.loads(proc.stdout.readline(65536))
-            except (OSError, ValueError):
-                proc.terminate()
-                raise Denied("SSH interrupted. Reopen and check status before retrying.") from None
-            return sanitized(data, command, room, origin)
+            if names is not None:
+                payload["names"] = names
+            return sanitized(actions(payload), command, room, origin)
 
-        panel = None
-        try:
-            call("status", "")
-            print("Operator connection verified for " + origin, flush=True)
-            if not args.check:
-                panel, address = start_panel(remote=call)
+        call("status", "")
+        print("Operator connection verified for " + origin, flush=True)
+        if args.check:
+            return
+
+        # Waiting for a change must never block the command stream.
+        with channel(cmd) as watches:
+            def watch(revision, timeout):
+                result = watches(dict(origin=origin, command="watch",
+                                      revision=revision, timeout=timeout))
+                require(set(result) == {"revision"} and type(result["revision"]) is int,
+                        "Invalid watch response.")
+                return result["revision"]
+
+            panel, address = start_panel(remote=call, watch=watch)
+            try:
                 require(webbrowser.open(address), "Open a browser on this computer.")
                 input("Press Enter to close the local panel. The relay stays online.\n")
-        finally:
-            if panel:
+            finally:
                 panel.shutdown()
                 panel.server_close()
-            proc.terminate()
 
 
 if __name__ == "__main__":

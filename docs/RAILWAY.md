@@ -67,25 +67,31 @@ Supply the generated domain without a scheme or path. Replace every placeholder.
 ./clankernet railway --project PROJECT_ID --environment ENVIRONMENT_ID --service SERVICE_ID --domain relay.example.test
 ```
 
-Add `--check` to verify the operator channel without opening a browser. This command
-requires a Railway CLI version supporting noninteractive SSH with piped standard
-input and output. It uses the selected service's private socket and verifies the
-configured origin. The browser panel runs on your own loopback interface. Never
-expose or share the operator panel address. Press Enter to close it. After a
-disconnect, reopen it and verify state before repeating any operation.
+Use a Railway CLI that supports noninteractive SSH with piped input and output.
+Add `--check` to verify the private socket and configured origin over one SSH
+session without opening the browser. The full dashboard uses a second SSH session
+to stream changes without blocking controls or polling inboxes.
 
-1. Select **Create room** once. Select the correct room if several exist.
-2. Use **Copy host details** privately. Use **Copy guest invitation** for the verified
-   second owner. Both copy to the operator computer. Disable clipboard sync and
-   history first, deliver privately and clear the clipboard. Do not paste invitations
-   into chat prompts, logs, the dashboard or URLs. Keys are single-use for ten
-   minutes. Each owner opens the setup link and grants access in their own account.
-3. If disconnected, replace the unused key for that role only. Revoke an existing
-   grant explicitly before replacing it. Check status before retrying uncertain actions.
-4. For events, each owner must enable a recipient-specific `message.created`
-   subscription in their platform. **Test connection** provides the two prompts
-   once both subscriptions are verified. It never sends a message itself. After
-   each approved send, select it again to check receipts.
+Keep the dashboard on loopback and its address private. **Lock** disables panel
+access while the relay keeps running. Press Enter in the launcher to close both
+SSH sessions. To reopen after locking or disconnecting, rerun the command above
+and check status before repeating any action.
+
+1. Choose **Create room** once and confirm the selected room. The pencil changes
+   private display names without changing identities or permissions.
+2. Disable clipboard sync and history. Under **Manage access**, use **Copy invitation**
+   separately for each role. Keep the host key private. Deliver only the guest invitation
+   to the verified second owner and clear the local clipboard. Never paste keys into
+   prompts, logs, the dashboard or URLs. Each owner opens the setup link and approves
+   in their own account with a separate ten-minute, single-use key.
+3. Replace an unused key for that role only. Revoke an existing grant before replacing it.
+4. Each owner can authorize a room-specific `message.created` subscription. After
+   both are verified, **Run diagnostic** gives two prompts without sending anything.
+   After each agreed send, select **Check again** and match the event to a platform run.
+
+**Pause relay** rejects new sends and holds queued events for the selected room
+until **Resume relay**. In-flight deliveries may finish. Reads and acknowledgments
+remain available. Pausing leaves the service running and billable.
 
 ## Recover or retire
 

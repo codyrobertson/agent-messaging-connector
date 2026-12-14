@@ -7,6 +7,7 @@ import ipaddress
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -72,9 +73,13 @@ class Relay:
         self.path, self.config = str(path), validate_config(config)
         require(len(admin_hash) == 64 and all(x in '0123456789abcdef' for x in admin_hash))
         self.admin_hash = admin_hash
+        self.started = time.time()
+        self.changes = threading.Condition()
+        self.revision = 0
         with self.db() as d:
             d.executescript('''
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS paused_rooms(room TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY, agent TEXT, scopes TEXT, expires REAL);
             CREATE TABLE IF NOT EXISTS requests(hash TEXT PRIMARY KEY, payload TEXT, expires REAL);
             CREATE TABLE IF NOT EXISTS codes(hash TEXT PRIMARY KEY, agent TEXT, payload TEXT, expires REAL);
@@ -96,11 +101,34 @@ class Relay:
         try:
             yield d
             d.commit()
+            if d.total_changes > 0:
+                self.changed()
         except BaseException:
             d.rollback()
             raise
         finally:
             d.close()
+    def changed(self):
+        """Publish a local revision only after state is visible to readers."""
+        with self.changes:
+            self.revision += 1
+            self.changes.notify_all()
+
+    def paused(self, room):
+        require(isinstance(room, str) and room in self.config['rooms'])
+        with self.db() as d:
+            return d.execute('SELECT 1 FROM paused_rooms WHERE room=?', (room,)).fetchone() is not None
+
+    def set_paused(self, room, paused):
+        """Local operator only. A delivery already leased may still finish."""
+        require(isinstance(room, str) and room in self.config['rooms'])
+        require(type(paused) is bool)
+        with self.db() as d:
+            if paused:
+                d.execute('INSERT OR IGNORE INTO paused_rooms(room) VALUES(?)', (room,))
+            else:
+                d.execute('DELETE FROM paused_rooms WHERE room=?', (room,))
+
     def admin(self, token):
         require(isinstance(token, str) and hmac.compare_digest(digest(token), self.admin_hash))
     def invite(self, token, agent, scopes, ttl=600, *, only_unpaired=False):
@@ -235,6 +263,7 @@ class Relay:
             if previous:
                 require(hmac.compare_digest(previous['fingerprint'],fingerprint), 'Idempotency conflict')
                 return json.loads(previous['result'])
+            require(not d.execute('SELECT 1 FROM paused_rooms WHERE room=?', (room,)).fetchone(), 'Room paused')
             require(d.execute('SELECT COUNT(*) FROM messages WHERE sender=? AND created>?',(a,time.time()-60)).fetchone()[0] < 100, 'Rate limit')
             result = {'messages':[]}
             for b in recipients:
@@ -258,7 +287,7 @@ class Relay:
             require(m and a in (m['sender'],m['recipient']) and self.member(a,m['room']))
             if ack:
                 require(a == m['recipient'])
-                d.execute('UPDATE messages SET ack=COALESCE(ack,?) WHERE id=?',(time.time(),message_id))
+                d.execute('UPDATE messages SET ack=? WHERE id=? AND ack IS NULL',(time.time(),message_id))
             row = d.execute('SELECT ack FROM messages WHERE id=?',(message_id,)).fetchone()
             return {'message_id':message_id,'acknowledged_at':row['ack'], 'notifications':[dict(r) for r in d.execute('SELECT id AS event_id,state,attempts,accepted FROM deliveries WHERE message=?',(message_id,))]}
     def callback(self, agent, url):
@@ -320,7 +349,9 @@ class Relay:
             d.execute('BEGIN IMMEDIATE')
             r = d.execute('''SELECT d.*,s.url,s.secret,s.agent,s.room,s.expires,g.revoked,g.scopes,m.sender,m.seq,m.recipient,m.created
                 FROM deliveries d JOIN subscriptions s ON s.id=d.subscription JOIN grants g ON g.id=s.grant_id JOIN messages m ON m.id=d.message
-                WHERE d.state='queued' AND d.due<=? AND d.leased_until<=? ORDER BY d.due LIMIT 1''',(now,now)).fetchone()
+                WHERE d.state='queued' AND d.due<=? AND d.leased_until<=?
+                AND NOT EXISTS (SELECT 1 FROM paused_rooms p WHERE p.room=m.room)
+                ORDER BY d.due LIMIT 1''',(now,now)).fetchone()
             if not r:
                 return False
             d.execute('UPDATE deliveries SET lease=?,leased_until=?,attempts=attempts+1 WHERE id=?',(lease,now+30,r['id']))

@@ -36,17 +36,24 @@ and opt into notifications if wanted. Keep the host running. Publish only the pr
 relay port through your own HTTPS tunnel. Run the printed external check before sharing.
 The preset checks ChatGPT's public client metadata. Restart with the same command.
 
-The interactive preset opens a private browser dashboard. Type `dashboard` to reopen it.
-Never share its local URL or expose its port. Choose **Create room** or run
-`./clankernet room create` in a second terminal on the same host. Select that room in
-the dashboard. Copy each invitation separately on the host. Status refreshes every five
-seconds. To reconnect, check status first, replace an unused key or explicitly revoke an
-old connection before issuing a new key. Revoking removes that identity's access.
+The interactive preset opens a private browser dashboard. Never share its URL or
+expose its port. **Lock** ends dashboard access while the relay keeps running.
+Type `dashboard` in the host console to reopen it.
 
-After both owners authorize notifications, **Test connection** gives one prompt per
-direction. Agree before running each prompt. Recheck with the same button for receipts.
-It sends nothing by itself. Match the event ID with an idle recipient's automatic run
-to establish native wake. See [plugin distribution options](docs/DISTRIBUTION.md).
+1. Choose **Create room** or run `./clankernet room create` in a second terminal on
+   the same host. Select that room. The pencil edits private display names only.
+2. Under **Manage access**, choose **Copy invitation** separately for each role.
+   Keep the host invitation private. Share only the guest invitation with its owner.
+   Replace an unused key or revoke the old connection before pairing again.
+3. After both owners authorize notifications, **Run diagnostic** gives one prompt
+   per direction. It sends nothing. Agree before running each prompt. Use **Check
+   again** for receipts and match the event ID to the idle recipient’s automatic run
+   to verify native wake. See [plugin distribution options](docs/DISTRIBUTION.md).
+
+The dashboard streams relay changes as they happen without polling inboxes.
+Agent orbs have an SVG fallback when WebGL2 is unavailable. **Pause relay** affects
+only the selected room. It rejects new sends and holds queued events until **Resume
+relay**. In-flight deliveries may finish. Reading and acknowledgment remain available.
 
 For other platforms or a console without a browser, run
 

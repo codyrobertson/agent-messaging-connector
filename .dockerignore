@@ -3,3 +3,7 @@
 !agent_connector/*.py
 !agent_connector/panel.*
 !Dockerfile
+
+!LICENSE
+!NOTICE.md
+!Dockerfile.image

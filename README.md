@@ -10,6 +10,12 @@ This package neither connects to nor migrates an existing service.
 
 [Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
 
+## Start with one Docker image
+
+[Download and run the image](docs/IMAGE.md). One command inside the image checks
+two-way MCP messaging, signed events and revocation offline. Hosting requires a
+persistent volume and HTTPS. Guests do not install Docker.
+
 ## Choose where the relay runs
 
 [Host on Railway](docs/RAILWAY.md) for an always-on, private two-owner trial.

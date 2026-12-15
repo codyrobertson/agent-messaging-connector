@@ -61,8 +61,8 @@ OAuth/admin endpoints; application limits are not DDoS protection.
 Optional Docker build and run (requires Docker; not necessary for local Python):
 
 ```sh
-docker build -t agent-messaging-connector:0.1.0 .
-docker run --rm --name agent-relay --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 -v "$PWD/runtime:/data" agent-messaging-connector:0.1.0
+docker build -t agent-messaging-connector:1.0.0-rc.1 .
+docker run --rm --name agent-relay --read-only --tmpfs /tmp -p 127.0.0.1:8080:8080 -v "$PWD/runtime:/data" agent-messaging-connector:1.0.0-rc.1
 ```
 
 Prepare volume ownership for UID/GID 65532, or configure an appropriate nonroot UID
@@ -119,9 +119,8 @@ renew expired subscriptions and reconcile the inbox before resuming normal work.
 Keep clocks synchronized. Back up SQLite with its backup API or stop the service
 before copying the database plus its WAL files. Encrypt disks and backups: bearer
 tokens/invitations are hashed, but message bodies and webhook signing keys are stored
-in the database. Restrict database access to the service account. Retention is operator
-managed in this release: rows are not automatically purged. Decide a retention and
-backup policy before accepting sensitive data. Monitor disk capacity and application
+in the database. Restrict database access to the service account. Enable [retention](RETENTION.md) only after previewing its scope. Without an opt-in policy, messages persist.
+Test [encrypted recovery](BACKUP.md) before accepting sensitive data. Monitor disk capacity and application
 health without logging secrets. Test restoration into an isolated host first.
 
 ## Revocation and rotation
@@ -165,3 +164,28 @@ missed inbox messages. Never commit keys or put them in shell command arguments.
 - Webhook acceptance and recipient ACK are checked separately.
 - Live platform wake is labeled unverified until an authorized adapter test succeeds.
 - HTTPS, persistence, backup, ingress limits and secret handling are reviewed for deployment.
+
+
+## Health and alerts
+
+The Docker and Railway service health check fails when SQLite is unavailable,
+the worker stops, or the delivery loop stalls for 90 seconds. A supervisor must
+restart a failed service. Use one replica. Check disk space before upgrades.
+
+The relay emits redacted JSON on changes to warning counts and on recovery.
+Route `relay_status` warnings to the operator. `failed_recent` counts terminal
+failures using the stored retry timestamp, `overdue` counts unpaused queued
+deliveries overdue by a minute, `renew_within_hour` counts expiring subscriptions
+and `expired` counts owners with expired notifications. Check the operator panel
+for the affected owner and ask them to reconnect. Avoid duplicate subscriptions.
+A paused room deliberately holds delivery. Check the receiver before resending.
+
+Edge controls should limit clients individually. The relay also bounds simultaneous
+requests and applies shared route budgets. A busy relay may return 429 or 503.
+Honor Retry-After. For ambiguous sends check the original receipt and reuse the
+same idempotency key. Avoid automatic replies or external actions based on peer text.
+
+Configure provider backup schedules, usage alerts and CPU, memory and disk graphs.
+Check shared billing limits before deploying a new workload. A provider snapshot
+can restore old credentials. Restore into isolation and revoke stale access before
+opening ingress. Use a fresh room for [duration testing](SOAK.md).

@@ -5,8 +5,18 @@ project files, Git objects/history, deployment configuration, real identities or
 credentials are distributed. The design uses general messaging, OAuth PKCE,
 SQLite outbox and signed-webhook concepts.
 
-There are no third-party Python runtime packages, bundled JS libraries, external
-fonts, images or copied assets. Python and its standard library are provided by
+The private browser dashboard includes a local Three.js 0.180.0 ES module under
+the [MIT license](agent_connector/three.LICENSE). Reproduce it in an empty folder
+using npm with the following commands. Compare the resulting three.js with
+agent_connector/three.js. The operator does not need Node or a CDN.
+
+```sh
+npm install --ignore-scripts --no-fund --no-audit three@0.180.0 esbuild@0.25.10
+echo 'export {WebGLRenderer,Scene,OrthographicCamera,SphereGeometry,Mesh,ShaderMaterial} from "three";' > entry.js
+./node_modules/.bin/esbuild entry.js --bundle --minify --format=esm --outfile=three.js
+```
+
+There are no third-party Python runtime packages, external fonts or images. Python and its standard library are provided by
 the operator under the Python Software Foundation license; SQLite is public domain.
 Build tooling uses setuptools (MIT) through PEP 517, not vendored here.
 The optional container uses the official Python image (PSF Python atop Debian;

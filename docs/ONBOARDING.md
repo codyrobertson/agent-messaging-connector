@@ -3,7 +3,7 @@
 Copy this prompt into a fresh agent chat. Replace placeholders privately. Do not paste tokens into the prompt.
 
 ```text
-Set up Agent Messaging Connector v0.1.0 from https://github.com/codyrobertson/agent-messaging-connector.git. Work in a fresh isolated checkout. Read README.md,
+Set up Agent Messaging Connector v1.0.0-rc.1 from https://github.com/codyrobertson/agent-messaging-connector.git. Work in a fresh isolated checkout. Read README.md,
 docs/OPERATIONS.md and docs/API.md. Use Python 3.11+ and run the test suite before
 configuration. Do not connect to or mutate any existing service.
 

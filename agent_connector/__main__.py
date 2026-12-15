@@ -6,6 +6,7 @@ import threading
 import time
 from .core import Relay, digest, fresh
 from .server import build_server
+from .operations import Operations
 from .webhooks import post
 
 def main():
@@ -38,11 +39,14 @@ def main():
     config=json.loads(Path(args.config).read_text())
     relay=Relay(args.db,config,Path(args.admin_hash_file).read_text().strip())
     server=build_server(relay,(args.bind,args.port))
+    operations = Operations(relay)
     stop=threading.Event()
     def worker():
         while not stop.is_set():
             try:
-                if not relay.dispatch_one(post): stop.wait(0.5)
+                sent = relay.dispatch_one(post)
+                operations.tick()
+                if not sent: stop.wait(0.5)
             except Exception:
                 # Deliberately omit payloads, URLs and secrets. Operators inspect counts via receipts.
                 stop.wait(2)

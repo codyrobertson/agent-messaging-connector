@@ -1,0 +1,68 @@
+name: Release images
+on:
+  push:
+    tags: ['v*-rc.*']
+
+permissions:
+  contents: read
+jobs:
+  image:
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check release version and build context
+        run: |
+          version="$(python3 -c 'from agent_connector.core import VERSION; print(VERSION)')"
+          test "$GITHUB_REF_NAME" = "v$version"
+          grep -Fx "version=$version" install.sh
+          python3 scripts/scan_snapshot.py
+          sudo apt-get update -qq && sudo apt-get install -y age
+          python3 -m unittest discover -s tests
+      - name: Build, exercise and export
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          image="clankernet:${GITHUB_REF_NAME#v}"
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -f Dockerfile.image -t "$image" .
+          test "$(docker image inspect "$image" --format '{{.Architecture}}')" = "$ARCH"
+          sh install.sh --check --local-image
+          docker run --rm --network none --entrypoint python "$image" -I /app/dashboard.pyz --help
+          docker save "$image" | gzip -n > "clankernet-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: clankernet-${{ matrix.arch }}
+          path: clankernet-*.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: clankernet-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested prerelease archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp install.sh dist/
+          cd dist
+          sha256sum clankernet-amd64.tar.gz clankernet-arm64.tar.gz install.sh > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "ClankerNet $GITHUB_REF_NAME" --notes-file ../docs/RELEASE.md SHA256SUMS install.sh clankernet-amd64.tar.gz clankernet-arm64.tar.gz

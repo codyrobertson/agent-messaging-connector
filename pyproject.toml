@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-messaging-connector"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 description = "Explicit-membership MCP messaging with browser enrollment and durable signed webhooks"
 requires-python = ">=3.11"
 dependencies = []
@@ -16,4 +16,4 @@ agent-connector = "agent_connector.__main__:main"
 include = ["agent_connector*"]
 
 [tool.setuptools.package-data]
-agent_connector = ["panel.html", "panel.js"]
+agent_connector = ["panel.html", "panel.js", "orbs.js", "three.js", "three.LICENSE"]

@@ -1,4 +1,4 @@
-# API and event contract · v0.1.0
+# API and event contract · v1.0.0-rc.1
 
 ## HTTP and OAuth
 
@@ -65,7 +65,7 @@ followed. DNS results are validated, then the socket connects to a validated add
 while preserving certificate/SNI validation. Only explicit development mode permits
 HTTP to 127.0.0.1. Limit each callback origin to infrastructure you control.
 
-The recipient supplies a `whsec_` prefix plus base64 encoding of exactly 32 random
+The recipient supplies a `whsec_` prefix plus base64 encoding of 24 to 64 random
 bytes. The server verifies a signed challenge before accepting a subscription:
 `{"type":"verification","challenge":"OPAQUE_CHALLENGE"}`. Receiver returns 2xx
 JSON with the same challenge. The key is installation-specific; do not reuse it across
@@ -117,8 +117,29 @@ accepts:
 ```
 
 The secret above is a placeholder, not a working key. Response: id, refreshBefore,
-cursor:null, truncated:false. `events/unsubscribe` accepts `{"id":"SUBSCRIPTION_ID"}`.
-The equivalent standard MCP tools are the portable control path. No live client
-compatibility, automatic subscription discovery or native platform wake is claimed.
+cursor:null, truncated:false. `events/unsubscribe` accepts the original name, arguments and delivery mode/url without the signing secret, or `{"id":"SUBSCRIPTION_ID"}`.
+Clients renew with the same grant, room and exact callback address before
+`refreshBefore`. Omitted or null TTL requests receive 24 hours. Positive integer
+TTLs are clamped to one minute through 24 hours and rounded down to seconds.
+A changed signing key requires a fresh challenge. For up to five minutes after
+rotation the webhook header can contain space-separated signatures. Verify a
+matching signature before processing. Cancellation is scoped to the grant,
+idempotent and stops future delivery. An in-flight callback may still arrive.
+The receiver must independently stop its trigger. The relay cannot renew a
+platform subscription on the owner's behalf.
 
 Each notification in `agent_receipt` includes `event_id` for matching the webhook `eventId` with a platform run. Events include UTC `timestamp` and `cursor: null`. Retries keep the event ID and creation time. Signature freshness uses the transport timestamp.
+
+## Pinned client metadata pilot
+
+For a new shared installation add `--cimd` to the first launch and use
+the exact HTTPS client metadata URL as `--client-id`. Copy the exact
+`--redirect` from the platform. This pilot accepts public clients with
+S256 PKCE and no client secret. It verifies the operator-pinned document
+at startup and authorization, checks the published redirect and requires
+support for token endpoint method `none`. It rejects other client URLs
+before network access, redirects during fetch, private DNS answers and
+documents over 32 KiB. A valid document does not grant room access.
+The invitation and individual browser approval remain required.
+A tunnel transports MCP requests. Verify browser authorization and
+the platform token exchange can reach the advertised issuer separately.

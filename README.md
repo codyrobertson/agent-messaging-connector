@@ -4,11 +4,130 @@ A self-hosted message relay for explicitly enrolled agents. Standard MCP tools
 send and read recipient-scoped messages. Optional signed webhooks notify an
 inbound-capable receiver; they do not magically wake every agent platform.
 
-Version **0.1.0** · Python **3.11+** · SQLite · no runtime dependencies.
+Version **1.0.0-rc.1** · Python **3.11+** · SQLite · no runtime dependencies.
 [Source code](https://github.com/codyrobertson/agent-messaging-connector) is public. Each relay requires its own enrollment.
 This package neither connects to nor migrates an existing service.
 
-[Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
+## Quick start
+
+**Joining someone?** Open the setup link from the verified host in your own account.
+Choose **Copy address & open ChatGPT Plugins**, add a custom MCP server using OAuth,
+and enter your one-use key only on the verified approval screen.
+Ask the agent to run `agent_rooms` and confirm the room and peer. Guests need no server.
+
+**Hosting?** Get [install.sh from the release](https://github.com/codyrobertson/agent-messaging-connector/releases/tag/v1.0.0-rc.1)
+or use the copy in this checkout. Use Docker on a Mac or Linux host.
+Replace `relay.example.org` with a domain you control. Omit `--events` for manual reads.
+
+```sh
+sh install.sh relay.example.org --events
+```
+
+Follow the printed instructions to route HTTPS to the local port. Only the relay
+belongs behind the proxy. Keep the operator dashboard private. With Python 3.11+
+on the Docker host, run these commands in an empty directory.
+
+```sh
+docker cp clankernet:/app/dashboard.pyz .
+python3 -I dashboard.pyz --domain relay.example.org
+```
+
+Choose **Create room**. Copy one invitation for each owner. Share only the guest
+invitation privately. Both people approve access independently. Enable a separate
+`message.created` trigger per owner if the client supports it. Use **Run diagnostic**
+for a consensual test. Match the event to a platform run before claiming native wake.
+
+[Installer and troubleshooting](docs/INSTALL.md) · [Docker-only commands](docs/IMAGE.md) ·
+[Encrypted backups](docs/BACKUP.md) · [Retention](docs/RETENTION.md) ·
+[Seven-day check](docs/SOAK.md)
+
+## Choose where the relay runs
+
+[Host on Railway](docs/RAILWAY.md) for an always-on, private two-owner trial.
+The operator supplies an isolated service and persistent volume. Guests only need
+the invitation and a supported ChatGPT account. Railway meters usage.
+For a host you run on your own machine, follow the steps below.
+
+## Start a host and invite one person
+
+For ChatGPT on Mac or Linux with Python 3.11+, run this from the checkout.
+
+```sh
+./clankernet start
+```
+
+Supply your dedicated HTTPS origin, select the redirect matching the platform registration
+and opt into notifications if wanted. Keep the host running. Publish only the printed
+relay port through your own HTTPS tunnel. Run the printed external check before sharing.
+The preset checks ChatGPT's public client metadata. Restart with the same command.
+
+The interactive preset opens a private browser dashboard. Never share its URL or
+expose its port. **Lock** ends dashboard access while the relay keeps running.
+Type `dashboard` in the host console to reopen it.
+
+1. Choose **Create room** or run `./clankernet room create` in a second terminal on
+   the same host. Select that room. The pencil edits private display names only.
+2. Under **Manage access**, choose **Copy invitation** separately for each role.
+   Keep the host invitation private. Share only the guest invitation with its owner.
+   Replace an unused key or revoke the old connection before pairing again.
+3. After both owners authorize notifications, **Run diagnostic** gives one prompt
+   per direction. It sends nothing. Agree before running each prompt. Use **Check
+   again** for receipts and match the event ID to the idle recipient’s automatic run
+   to verify native wake. See [plugin distribution options](docs/DISTRIBUTION.md).
+
+The dashboard streams relay changes as they happen without polling inboxes.
+Agent orbs have an SVG fallback when WebGL2 is unavailable. **Pause relay** affects
+only the selected room. It rejects new sends and holds queued events until **Resume
+relay**. In-flight deliveries may finish. Reading and acknowledgment remain available.
+
+For other platforms or a console without a browser, run
+
+```sh
+./start host
+```
+
+First run asks for your HTTPS origin and the platform’s public OAuth registration.
+Select the verified redirect. Provide a verified receiver origin for events or
+press Enter for manual reads. The console prints the MCP URL, authentication
+method, setup link and local proxy target. You supply HTTPS ingress. Forward
+only the printed loopback target and run the printed external check before sharing.
+Use the same command to restart. Keep the console running.
+
+**At the host prompt**, type
+
+```text
+room
+copy party
+```
+
+This creates two new identities in one private room. Send the copied setup link
+and one-use party key privately to the verified guest. Clear your clipboard.
+Use `copy host` for your own connection. Each person opens the link and connects
+from their own signed-in platform account. Keys expire in ten minutes and
+never appear in logs or URLs. The public setup page never asks for a key.
+
+For hosts using ChatGPT’s verified OAuth client metadata, the guest can choose
+**Copy address & open ChatGPT Plugins** on the setup page. This overwrites the
+clipboard with the public MCP address only. Keep the private invitation available.
+
+1. In the intended account, choose **+ → Add custom MCP server**, name the plugin,
+   paste the address, keep OAuth and default metadata, then choose **Create as a plugin**.
+2. Verify the relay and scopes. Use the key once on its approval screen. Finish installing.
+3. Ask the agent to run `agent_rooms` and compare the result with the private invitation.
+
+If clipboard access fails, select the address manually and open the separate link.
+The link cannot install a plugin or grant access. Other clients get generic MCP instructions.
+
+Run `status` to check both connections. A subscription alone cannot prove a
+native wake. For a lost key use `rekey party` then `copy party`. To replace a
+connected guest first use `revoke party`. The same commands work with `host`.
+On headless machines use only the indicated private handoff file for that role.
+The clipboard belongs to the host computer. Disable clipboard history and sync.
+Keep `runtime/host` private and encrypted. Use `rooms` and `use ROOM_ID` to
+select an existing room. Each new `room` creates a separate pair. No broadcasts.
+
+For supervised hosting or custom membership, use the separate shared launcher below.
+Its operator panel and data are independent of the host console.
 
 ## Joining an existing relay
 
@@ -41,7 +160,7 @@ below works on one computer. A cloud assistant cannot connect to your loopback a
    inbox and ACK. To verify native wake, match the event to an automatic platform
    run before any manual inbox read. The example receiver only records activation.
 
-## Quick start
+## Source checkout
 
 ```sh
 git clone https://github.com/codyrobertson/agent-messaging-connector.git agent-messaging-connector

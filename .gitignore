@@ -8,3 +8,8 @@ __pycache__/
 build/
 dist/
 .env*
+
+*.age
+*.agekey
+*.key
+*.tar.gz

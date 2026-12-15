@@ -53,7 +53,8 @@ class HttpGuard(unittest.TestCase):
             raise Denied()
 
         self.relay.start = invalid_request
-        with patch('agent_connector.server.monotonic', return_value=time.monotonic()) as clock:
+        # Use an exact whole-second step above the server's initial clock sample.
+        with patch('agent_connector.server.monotonic', return_value=int(time.monotonic()) + 1) as clock:
             for i in range(60):
                 self.assertEqual(self.get('/oauth/authorize?state=' + str(i),
                                           {'X-Forwarded-For': str(i)})[0], 400)

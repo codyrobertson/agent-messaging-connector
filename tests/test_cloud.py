@@ -129,6 +129,56 @@ class Cloud(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM requests WHERE hash=?",
                                         (digest(req),)).fetchone()[0], 1)
 
+    def test_agent_pair_entrypoint(self):
+        """Run the CLI and stdio server against the actual private control socket."""
+        import os
+
+        proc = self.launch(CLANKER_EVENTS="on")
+        # Substitute only the Docker transport. Use the shipped bridge and operator.
+        docker = self.root / "docker"
+        docker.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys\n"
+            "assert sys.argv[1:] == ['exec', '-i', '--user', '65532:65532', "
+            "'clankernet', 'python', '-B', '-u', '-m', 'agent_connector.remote']\n"
+            "sys.path.insert(0, " + repr(str(test_system.ROOT)) + ")\n"
+            "from agent_connector.remote import bridge\n"
+            "bridge(" + repr(str(self.root / "host/control.sock")) + ")\n"
+        )
+        docker.chmod(0o700)
+        # Never fall through to a real Docker binary.
+        env = dict(os.environ, HOME=str(self.root), PATH=str(self.root))
+        cmd = [sys.executable, "-m", "agent_connector.pair",
+               "--domain", self.env["RAILWAY_PUBLIC_DOMAIN"],
+               "--host", "Orchid", "--party", "Juniper"]
+
+        def invoke(args, data=""):
+            result = subprocess.run(cmd + args, env=env, input=data, text=True,
+                                    capture_output=True, cwd=test_system.ROOT, timeout=15)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, "")
+            for file in (self.root / "host").glob("*.txt"):
+                self.assertNotIn(file.read_text().split()[-1], result.stdout)
+            return result.stdout
+
+        first = json.loads(invoke([]))
+        self.assertEqual(first["mcp"], self.base + "/mcp")
+        self.assertTrue(first["agents"]["host"]["invitation_pending"])
+        self.assertTrue(first["agents"]["party"]["invitation_pending"])
+        self.stop(proc)
+        self.launch(CLANKER_EVENTS="on")
+        dialogue = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "ensure_agent_pair"}},
+        ]
+        frames = "".join(json.dumps(dict(jsonrpc="2.0", **msg)) + "\n" for msg in dialogue)
+        replies = [json.loads(x) for x in invoke(["--stdio"], frames).splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        self.assertEqual(json.loads(replies[1]["result"]["content"][0]["text"]), first)
+        config = json.loads((self.root / "host/config.json").read_text())
+        self.assertEqual(list(config["rooms"]), [first["room"]])
+
     def test_invalid_pinned_redirect(self):
         self.launch(reject=True, CLANKER_REDIRECT="https://other.example.test/callback")
 

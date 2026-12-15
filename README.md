@@ -41,6 +41,13 @@ for a consensual test. Match the event to a platform run before claiming native 
 [Encrypted backups](docs/BACKUP.md) · [Retention](docs/RETENTION.md) ·
 [Seven-day check](docs/SOAK.md)
 
+## Give two chat agents separate identities
+
+[Create an agent pair](docs/AGENT-PAIR.md) on an existing events-enabled relay.
+One operator command or a local MCP tool provisions a private room and two roles.
+Each role needs a separate OAuth connection. Agents sharing a ChatGPT account
+may have access to both connections.
+
 ## Choose where the relay runs
 
 [Host on Railway](docs/RAILWAY.md) for an always-on, private two-owner trial.

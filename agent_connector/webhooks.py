@@ -23,13 +23,16 @@ def connection(p, development=False):
     conn._create_connection = lambda *args, **kwargs: socket.create_connection((addresses[0][4][0],port),timeout=5)
     return conn
 
-def post(url, secret, subscription, event_id, payload, development=False):
+def post(url, secret, subscription, event_id, payload, development=False, *, previous_secret=None):
     p = urlsplit(url)
     conn = connection(p, development)
     body = canonical(payload).encode()
     stamp = str(int(time.time()))
+    signatures = [signature(secret,event_id,stamp,body)]
+    if previous_secret is not None:
+        signatures.append(signature(previous_secret,event_id,stamp,body))
     try:
-        conn.request('POST',p.path+('?' + p.query if p.query else ''),body,{'Content-Type':'application/json','webhook-id':event_id,'webhook-timestamp':stamp,'webhook-signature':signature(secret,event_id,stamp,body),'X-MCP-Subscription-Id':subscription})
+        conn.request('POST',p.path+('?' + p.query if p.query else ''),body,{'Content-Type':'application/json','webhook-id':event_id,'webhook-timestamp':stamp,'webhook-signature':' '.join(signatures),'X-MCP-Subscription-Id':subscription})
         res = conn.getresponse()
         return res.status,res.read(8192)
     finally:
@@ -54,7 +57,11 @@ class ReceiverInbox:
             require(abs(time.time()-int(stamp)) <= 300, 'Stale event')
         except ValueError:
             raise Denied() from None
-        require(hmac.compare_digest(signature(self.secret,eid,stamp,body),headers.get('webhook-signature','')), 'Bad signature')
+        expected = signature(self.secret,eid,stamp,body)
+        candidates = headers.get('webhook-signature','').split(' ')
+        require(1 <= len(candidates) <= 2 and any(
+            value.isascii() and hmac.compare_digest(expected, value) for value in candidates
+        ), 'Bad signature')
         if self.subscription is not None:
             require(headers.get('X-MCP-Subscription-Id') == self.subscription)
         p = json.loads(body)

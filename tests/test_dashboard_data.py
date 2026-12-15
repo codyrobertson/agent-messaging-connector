@@ -166,3 +166,69 @@ class DashboardData(unittest.TestCase):
         data = snapshot(self.console)
         self.assertEqual(data["counts"]["messages"], 42)
         self.assertEqual([event["at"] for event in data["activity"]], [NOW - i for i in range(35)])
+
+    def page(self):
+        from agent_connector.dashboard_view import render
+        room = self.console.selected
+        return render(dict(view=snapshot(self.console), labels=["First", "Second"], rooms=[room],
+                           room=room, join="https://relay.example.test/join"))
+
+    def test_expired_grant_can_be_replaced_after_revoke(self):
+        self.pair()
+        self.clock.return_value += 2000
+        html = self.page()
+        self.assertIn("Reconnect this owner", html)
+        self.assertIn('data-command="revoke party"', html)
+        self.assertNotIn('data-command="rekey party"', html)
+        self.console.command("revoke party")
+        html = self.page()
+        self.assertIn('data-command="rekey party"', html)
+        self.assertIn('data-command="revoke host"', html)
+        self.console.command("rekey party")
+        self.assertIn('data-command="copy party"', self.page())
+
+    def test_authorization_in_progress_cannot_be_mistaken_for_expired_invite(self):
+        self.console.create()
+        host, _ = self.console.members()
+        with self.relay.db() as db:
+            db.execute("DELETE FROM invites WHERE agent=?", (host,))
+            db.execute("INSERT INTO codes VALUES (?,?,?,?)", (
+                "private-code", host, "private-payload", NOW + 120))
+        html = self.page()
+        self.assertIn("Finish connecting", html)
+        self.assertIn('data-command="revoke host"', html)
+        self.assertNotIn('data-command="rekey host"', html)
+        self.assertNotIn("private-code", html)
+        self.assertNotIn("private-payload", html)
+        self.assertEqual(snapshot(self.console)["nextChange"], NOW + 120)
+        self.clock.return_value += 120
+        self.assertIn('data-command="rekey host"', self.page())
+
+    def test_deadline_then_renewal_then_expiry(self):
+        _, host, party = self.pair()
+        with self.relay.db() as db:
+            db.execute("UPDATE tokens SET expires=?", (NOW + 3 * 86400,))
+            db.execute("UPDATE subscriptions SET expires=?", (NOW + 3800,))
+            db.execute("INSERT INTO callback_checks VALUES (?,?)", ("private-sub", NOW))
+            db.execute("UPDATE grants SET scopes=? WHERE agent=?", (canonical(["messages:send"]), host))
+        self.assertEqual(snapshot(self.console)["nextChange"], NOW + 200)
+        self.assertNotIn("Renewal due soon", self.page())
+        self.assertIn("Manual access", self.page())
+        self.assertIn("Callback verified", self.page())
+        self.clock.return_value += 200
+        html = self.page()
+        self.assertIn("Renewal due soon", html)
+        self.assertIn('data-go="access" data-owner="1"', html)
+        self.assertNotIn("private-secret", html)
+        self.assertNotIn("receiver.example", html)
+        self.assertEqual(snapshot(self.console)["nextChange"], NOW + 3800)
+        with self.relay.db() as db:
+            db.execute("UPDATE subscriptions SET expires=? WHERE agent=?", (NOW + 8400, party))
+        self.assertNotIn("Renewal due soon", self.page())
+        self.assertEqual(snapshot(self.console)["nextChange"], NOW + 4800)
+        self.clock.return_value = NOW + 8400
+        self.assertIn("No active subscription", self.page())
+        self.assertNotIn("Callback verified", self.page())
+        self.assertNotIn("Access expires soon", self.page())
+        self.clock.return_value = NOW + 2 * 86400
+        self.assertIn("Access expires soon", self.page())

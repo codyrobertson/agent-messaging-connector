@@ -50,6 +50,6 @@ def load(env):
     except ValueError:
         raise Denied("invalid_redirect") from None
     # Fetch only the pinned platform document, never a URL from the environment.
-    cimd.verify(CHATGPT_CLIENT, [redirect])
+    cimd.verify(CHATGPT_CLIENT, [redirect], startup=True)
     events = [CHATGPT_RECEIVER] if mode == "on" else []
     return "https://" + domain, redirect, events, int(port)

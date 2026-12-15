@@ -1,10 +1,13 @@
 """Stateless MCP Streamable HTTP (JSON response mode), OAuth PKCE and admin UI."""
 import html
 import json
+import math
 import secrets
+import socket
 import threading
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 from .core import Denied, SCOPES, VERSION, require, canonical
 from .webhooks import post
@@ -26,8 +29,27 @@ ADMIN = '''<!doctype html><html><meta charset="utf-8"><title>Agent connector enr
 <button>Create 10-minute invitation</button></form><pre id="result"></pre><script src="/admin.js"></script></body></html>'''
 ADMIN_JS = '''document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const token=document.querySelector('#token');try{const r=await fetch('/admin/invite',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token.value},body:JSON.stringify({agent:document.querySelector('#agent').value,scopes:document.querySelector('#scopes').value.trim().split(/\\s+/)})});document.querySelector('#result').textContent=JSON.stringify(await r.json(),null,2);}catch(e){document.querySelector('#result').textContent='Request failed';}finally{token.value='';}});'''
 
+class Budget:
+    """One token per request. Fixed route keys keep memory bounded behind proxies."""
+    def __init__(self, per_minute):
+        self.capacity = self.tokens = per_minute
+        self.last = monotonic()
+        self.lock = threading.Lock()
+
+    def retry_after(self):
+        with self.lock:
+            now = monotonic()
+            self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.capacity / 60)
+            self.last = now
+            if self.tokens < 1:
+                return max(1, math.ceil((1 - self.tokens) * 60 / self.capacity))
+            self.tokens -= 1
+            return 0
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    input_deadline = 20
     request_queue_size = 32
     def __init__(self,*args,**kw):
         self.slots = threading.BoundedSemaphore(16)
@@ -54,16 +76,80 @@ class Server(ThreadingHTTPServer):
 def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=True,panel_only=False):
     base = relay.config['public_url']
     cookie_name = 'approval' if relay.config['development'] else '__Host-approval'
+    # Budgets are per relay, never keyed on spoofable forwarding headers.
+    # The trusted ingress can apply its own per-client and bandwidth limits.
+    budgets = {path: Budget(rate) for path, rate in {
+        '/oauth/authorize': 60, '/oauth/token': 120, '/oauth/revoke': 60,
+        '/admin/invite': 60, '/admin/revoke': 60, '/health': 120,
+        '/mcp': 1200, 'other': 300,
+    }.items()}
+    approvals = Budget(60)
+    starts = threading.BoundedSemaphore(4)  # Leave room for MCP during CIMD lookups.
+
     class Handler(BaseHTTPRequestHandler):
+        def version_string(self):
+            return 'Relay'
+
+        def send_error(self, code, message=None, explain=None):
+            # BaseHTTPRequestHandler can reflect raw request lines in its HTML.
+            self.close_connection = True
+            self.reply(code, {'error': 'Request rejected'})
+
+        def handle(self):
+            # Socket timeouts bound inactivity. Also cap total input time when
+            # a client trickles bytes. HTTP/1.0 responses close each connection.
+            def expire():
+                try:
+                    self.connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+            timer = threading.Timer(self.server.input_deadline, expire)
+            timer.start()
+            try:
+                super().handle()
+            except (ConnectionError, TimeoutError):
+                pass
+            except Exception:
+                # Avoid logging exception text containing request data.
+                if not getattr(self, 'responding', False):
+                    self.reply(503, {'error': 'Service unavailable'})
+            finally:
+                timer.cancel()
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if (not self.path.startswith('/') or len(self.path) > 8192 or self.headers.defects
+                    or 'Transfer-Encoding' in self.headers
+                    or any(len(self.headers.get_all(k, [])) > 1 for k in (
+                        'Host', 'Content-Length', 'Content-Type', 'Origin', 'Authorization',
+                        'MCP-Protocol-Version', 'X-Setup-Session', 'Cookie'))):
+                self.send_error(400)
+                return False
+            path = urlsplit(self.path).path
+            budget = budgets.get(path, budgets['other'])
+            if self.command == 'POST' and path == '/oauth/authorize':
+                budget = approvals
+            delay = budget.retry_after()
+            if delay:
+                self.reply(429, {'error': 'Rate limit'}, headers={'Retry-After': str(delay)})
+                return False
+            return True
+
         def log_message(self,*args):
             pass  # URL queries, credentials and payloads never enter access logs.
         def reply(self,status,data=None,kind='application/json',headers=None):
             body = b'' if data is None else canonical(data).encode() if kind == 'application/json' else data.encode()
+            self.responding = True
             self.send_response(status)
+            self.send_header('X-Frame-Options', 'DENY')
+            if not relay.config['development'] and not panel_only:
+                self.send_header('Strict-Transport-Security', 'max-age=31536000')
             for k,v in {'Content-Type':kind,'Content-Length':str(len(body)),'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",**(headers or {})}.items():
                 self.send_header(k,v)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != 'HEAD':
+                self.wfile.write(body)
         def bearer(self):
             scheme,_,token = self.headers.get('Authorization','').partition(' ')
             require(scheme == 'Bearer' and 1 <= len(token) <= 256)
@@ -80,7 +166,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
             if panel_only:
                 require(urlsplit(self.path).path in ('/setup','/setup.js'))
         def form(self,raw):
-            q=parse_qs(raw,strict_parsing=True)
+            q=parse_qs(raw,strict_parsing=True,keep_blank_values=True,max_num_fields=32)
             require(all(len(v)==1 for v in q.values()))
             return {k:v[0] for k,v in q.items()}
         def do_GET(self):
@@ -113,7 +199,12 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 if path == '/oauth/authorize':
                     p=self.form(urlsplit(self.path).query)
                     require(set(p.get('scope','').split()) <= getattr(self.server,'scopes',SCOPES))
-                    req=relay.start(p)
+                    if not starts.acquire(False):
+                        return self.reply(503, {'error': 'Busy'}, headers={'Retry-After': '2'})
+                    try:
+                        req=relay.start(p)
+                    finally:
+                        starts.release()
                     page='<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Approve agent connection</title><h1>Approve agent connection</h1><p>Client: '+html.escape(p['client_id'])+'</p><p>Requested permissions: '+html.escape(p['scope'])+'</p><p>Confirm your platform account and workspace before approval. This relay cannot verify the signed-in account. Only enter an invitation issued by your administrator for your agent. Never enter an admin credential.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="request" value="'+req+'"><label>One-use invitation <input name="invitation" type="password" autocomplete="one-time-code" required></label><button>Approve</button></form></html>'
                     # Cross-origin redirects need the registered callback in form-action.
                     # same-origin preserves Origin on the approval POST without leaking the query.
@@ -131,10 +222,13 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
             try:
                 self.origin()
                 require(self.headers.get('MCP-Protocol-Version') in (None,'2025-06-18'))
-                require(not self.headers.get('Transfer-Encoding'))
-                n=int(self.headers.get('Content-Length','0'))
+                size = self.headers.get('Content-Length','0')
+                require(size.isascii() and size.isdigit())
+                n = int(size)
                 require(1 <= n <= 32768)
-                raw=self.rfile.read(n).decode()
+                payload = self.rfile.read(n)
+                require(len(payload) == n)
+                raw = payload.decode()
                 path=urlsplit(self.path).path
                 if path.startswith('/oauth/'):
                     require(self.headers.get('Content-Type','').split(';')[0] == 'application/x-www-form-urlencoded')
@@ -197,6 +291,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 return result({'tools':[{'name':n,'description':desc,'inputSchema':{'type':'object','properties':props,'required':required,'additionalProperties':False},'annotations':{'readOnlyHint':n in ('agent_rooms','agent_inbox','agent_receipt'),'openWorldHint':n in ('agent_send','agent_subscribe')},'securitySchemes':[{'type':'oauth2','scopes':[scope] if scope else []}]} for n,desc,props,required,scope in TOOLS if enabled or scope != 'events:subscribe']})
             if method in ('events/list','events/subscribe','events/unsubscribe'):
                 try:
+                    require(enabled or method == 'events/unsubscribe')
                     grant = relay.auth(token,'events:subscribe')
                     if method == 'events/list':
                         panel = getattr(self.server, 'panel', None)
@@ -212,11 +307,14 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                     require(set(args['arguments'])=={'room'})
                     if method == 'events/unsubscribe':
                         return result(relay.unsubscribe_target(token,args['arguments']['room'],args['delivery']['url']))
-                    ttl=args.get('ttlMs',86400000)
-                    require(type(ttl) is int and 60000 <= ttl <= 86400000)
+                    ttl = args.get('ttlMs')
+                    if ttl is None:
+                        ttl = 86400000
+                    require(type(ttl) is int and ttl > 0)
+                    ttl = min(86400000, max(60000, ttl))
                     out=relay.subscribe(token,args['arguments']['room'],args['delivery']['url'],args['delivery']['secret'],transport,ttl//1000)
-                    import datetime,time
-                    return result({'id':out['id'],'refreshBefore':datetime.datetime.fromtimestamp(time.time()+out['expires_in'],datetime.timezone.utc).isoformat().replace('+00:00','Z'),'cursor':None,'truncated':False})
+                    import datetime
+                    return result({'id':out['id'],'refreshBefore':datetime.datetime.fromtimestamp(out['expires_at'],datetime.timezone.utc).isoformat().replace('+00:00','Z'),'cursor':None,'truncated':False})
                 except (Denied,ValueError,TypeError,KeyError,AttributeError):
                     return error(-32602,'Invalid or unauthorized subscription')
                 except Exception:
@@ -226,6 +324,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                     name=args['name']; data=args.get('arguments',{})
                     spec=next((t for t in TOOLS if t[0] == name),None)
                     require(spec and isinstance(data,dict) and set(data) <= set(spec[2]) and set(spec[3]) <= set(data))
+                    require(enabled or name != 'agent_subscribe')
                     if name == 'agent_rooms': out=relay.rooms(token)
                     elif name == 'agent_send': out=relay.send(token,**data)
                     elif name == 'agent_inbox': out=relay.inbox(token,**data)

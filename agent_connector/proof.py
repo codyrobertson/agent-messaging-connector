@@ -64,7 +64,7 @@ def guide(console):
                 continue
             mid = json.loads(record["result"])["messages"][0]["message_id"]
             receipt = db.execute(
-                """SELECT m.ack, d.id, d.state, d.accepted FROM messages m
+                """SELECT m.created, m.ack, d.id, d.state, d.accepted FROM messages m
                    LEFT JOIN deliveries d ON d.message=m.id AND d.subscription=?
                    WHERE m.id=? AND m.room=? AND m.sender=? AND m.recipient=? AND m.body=?""",
                 (subs[1-i], mid, room, sender, recipient, marker),
@@ -74,6 +74,8 @@ def guide(console):
                 continue
             state = "accepted" if receipt["accepted"] else receipt["state"] or "missing"
             ack = "yes" if receipt["ack"] else "pending"
+            when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(receipt["created"]))
+            lines.append("Existing diagnostic sent " + when)
             lines.append(f"Relay stored · Callback {state} · ACK {ack}")
             if receipt["id"]:
                 lines.append("Match automatic run to event " + receipt["id"])

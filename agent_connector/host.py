@@ -18,6 +18,7 @@ from .core import Denied, Relay, digest, fresh, require, validate_config
 from .server import build_server
 from .setup import ROOT, save
 from .shared import origin
+from .operations import Operations
 from .webhooks import post
 
 ROLES = ("host", "party")
@@ -366,12 +367,15 @@ def run(args):
         http.join_hash = JOIN_HASH
         if not events:
             http.scopes = {"messages:read", "messages:send"}
+        operations = Operations(relay)
         stop = threading.Event()
 
         def work():
             while not stop.is_set():
                 try:
-                    if not relay.dispatch_one(post):
+                    sent = relay.dispatch_one(post)
+                    operations.tick()
+                    if not sent:
                         stop.wait(0.5)
                 except Exception:
                     stop.wait(2)

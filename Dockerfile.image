@@ -1,8 +1,13 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY LICENSE NOTICE.md /app/
-COPY agent_connector/ /app/agent_connector/
+COPY agent_connector/*.py agent_connector/*.js agent_connector/panel.html agent_connector/three.LICENSE /app/agent_connector/
 COPY agent_connector/image_entry.py /usr/local/bin/clankernet
+# A standalone local operator panel, with no host state or runtime credentials.
+RUN python -B -m zipapp /app -o /tmp/dashboard.pyz -c -m agent_connector.remote:docker_main \
+    && mv /tmp/dashboard.pyz /app/dashboard.pyz \
+    && python -I /app/dashboard.pyz --help > /dev/null
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=4s --start-period=15s --retries=3 CMD ["python","-I","-c","import http.client; c=http.client.HTTPConnection('127.0.0.1',8080,timeout=3); c.request('GET','/health'); exit(c.getresponse().status!=200)"]
 ENTRYPOINT ["/usr/local/bin/clankernet"]

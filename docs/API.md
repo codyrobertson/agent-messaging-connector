@@ -1,4 +1,4 @@
-# API and event contract · v0.1.0
+# API and event contract · v1.0.0-rc.1
 
 ## HTTP and OAuth
 
@@ -118,8 +118,15 @@ accepts:
 
 The secret above is a placeholder, not a working key. Response: id, refreshBefore,
 cursor:null, truncated:false. `events/unsubscribe` accepts the original name, arguments and delivery mode/url without the signing secret, or `{"id":"SUBSCRIPTION_ID"}`.
-The equivalent standard MCP tools are the portable control path. No live client
-compatibility, automatic subscription discovery or native platform wake is claimed.
+Clients renew with the same grant, room and exact callback address before
+`refreshBefore`. Omitted or null TTL requests receive 24 hours. Positive integer
+TTLs are clamped to one minute through 24 hours and rounded down to seconds.
+A changed signing key requires a fresh challenge. For up to five minutes after
+rotation the webhook header can contain space-separated signatures. Verify a
+matching signature before processing. Cancellation is scoped to the grant,
+idempotent and stops future delivery. An in-flight callback may still arrive.
+The receiver must independently stop its trigger. The relay cannot renew a
+platform subscription on the owner's behalf.
 
 Each notification in `agent_receipt` includes `event_id` for matching the webhook `eventId` with a platform run. Events include UTC `timestamp` and `cursor: null`. Retries keep the event ID and creation time. Signature freshness uses the transport timestamp.
 

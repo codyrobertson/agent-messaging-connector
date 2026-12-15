@@ -15,8 +15,9 @@ ROOT = Path("/data/host")
 ROOM = re.compile(r"room-[a-f0-9]{16}")
 HELP = {
     "usage": "docker exec clankernet clankernet COMMAND [--room ID]",
+    "dashboard": "Copy /app/dashboard.pyz from your trusted container and run python3 -I dashboard.pyz --help locally.",
     "commands": ["room", "status", "export host|party", "revoke host|party",
-                 "rekey host|party", "test"],
+                 "rekey host|party", "test", "pause", "resume"],
     "export": "Copy the indicated file privately. Never share the host key.",
     "test": "Show instructions and receipts. This command sends no messages.",
 }
@@ -38,7 +39,15 @@ def call(origin, command, room):
             or (result["room"] and not ROOM.fullmatch(result["room"]))
             or not all(ROOM.fullmatch(r) for r in result["rooms"])):
         raise ValueError
-    return {k: result[k] for k in ("room", "rooms", "join", "status", "proof")}
+    public = {k: result[k] for k in ("room", "rooms", "join", "status", "proof")}
+    # Explicitly allowlist operator metadata. Never print an entire control response.
+    view = result["view"]
+    public.update(mcp=origin + "/mcp", paused=view["paused"], events=view["events"],
+                  counts=view["counts"])
+    fields = ("role", "id", "connected", "subscribed", "grantExpires",
+              "inviteExpires", "subscriptionExpires", "lastAck", "lastSent")
+    public["agents"] = [{k: agent[k] for k in fields} for agent in view["agents"]]
+    return public
 
 
 def run(args):
@@ -49,7 +58,7 @@ def run(args):
             return {"error": "Use --room followed by a valid room ID."}
         room = args[index + 1]
         del args[index:index + 2]
-    if not (args in (["room"], ["status"], ["test"]) or
+    if not (args in (["room"], ["status"], ["test"], ["pause"], ["resume"]) or
             (len(args) == 2 and args[0] in ("revoke", "rekey", "export")
              and args[1] in ("host", "party"))):
         return {"error": "Invalid command.", **HELP}

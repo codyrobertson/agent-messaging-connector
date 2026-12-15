@@ -7,12 +7,12 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 files=subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
-patterns=[r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',r'gh[pousr]_[A-Za-z0-9]{30,}',r'github_pat_[A-Za-z0-9_]{30,}',r'AKIA[0-9A-Z]{16}',r'whsec_[A-Za-z0-9+/=]{30,}',r'Bearer [A-Za-z0-9_-]{40,}']
+patterns=[r'AGE-SECRET-KEY-1[0-9A-Z]{30,}',r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',r'gh[pousr]_[A-Za-z0-9]{30,}',r'github_pat_[A-Za-z0-9_]{30,}',r'AKIA[0-9A-Z]{16}',r'whsec_[A-Za-z0-9+/=]{30,}',r'Bearer [A-Za-z0-9_-]{40,}']
 allowed={'127.0.0.1','modelcontextprotocol.io','www.standardwebhooks.com','github.com'}
 errors=[]
 for name in filter(None,files):
     p=PurePosixPath(name)
-    if any(part in ('runtime','.venv','__pycache__') for part in p.parts) or p.name.startswith('.env') or any(x in p.name for x in ('.sqlite3','.db-wal','admin-token','admin.sha256')):
+    if p.suffix in {'.age','.agekey','.key'} or any(part in ('runtime','.venv','__pycache__') for part in p.parts) or p.name.startswith('.env') or any(x in p.name for x in ('.sqlite3','.db-wal','admin-token','admin.sha256')):
         errors.append((name,'runtime or credential filename'))
     raw=subprocess.check_output(['git','show',':'+name])
     try:text=raw.decode()

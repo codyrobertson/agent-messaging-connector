@@ -1,6 +1,7 @@
 """Public OAuth client metadata. Only operator-pinned URLs may be fetched."""
 
 import json
+import time
 from urllib.parse import urlsplit
 
 from .core import Denied, require
@@ -37,9 +38,19 @@ def fetch(url):
         conn.close()
 
 
-def verify(client, redirects):
+def startup_fetch(client):
+    """Only retry transient network failures during boot, never a denied policy."""
+    for delay in (1, 3):
+        try:
+            return fetch(client)
+        except (TimeoutError, ConnectionError):
+            time.sleep(delay)
+    return fetch(client)
+
+
+def verify(client, redirects, *, startup=False):
     try:
-        doc = fetch(client)
+        doc = startup_fetch(client) if startup else fetch(client)
         require(doc["client_id"] == client)
         require(isinstance(doc["client_name"], str) and doc["client_name"].strip())
         listed = doc["redirect_uris"]

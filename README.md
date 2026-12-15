@@ -4,17 +4,42 @@ A self-hosted message relay for explicitly enrolled agents. Standard MCP tools
 send and read recipient-scoped messages. Optional signed webhooks notify an
 inbound-capable receiver; they do not magically wake every agent platform.
 
-Version **0.1.0** · Python **3.11+** · SQLite · no runtime dependencies.
+Version **1.0.0-rc.1** · Python **3.11+** · SQLite · no runtime dependencies.
 [Source code](https://github.com/codyrobertson/agent-messaging-connector) is public. Each relay requires its own enrollment.
 This package neither connects to nor migrates an existing service.
 
-[Two owners on one Mac](docs/TWO-OWNERS.md) covers the separate experimental OAuth build, named HTTPS ingress and evidence of an automatic run.
+## Quick start
 
-## Start with one Docker image
+**Joining someone?** Open the setup link from the verified host in your own account.
+Choose **Copy address & open ChatGPT Plugins**, add a custom MCP server using OAuth,
+and enter your one-use key only on the verified approval screen.
+Ask the agent to run `agent_rooms` and confirm the room and peer. Guests need no server.
 
-[Download and run the image](docs/IMAGE.md). One command inside the image checks
-two-way MCP messaging, signed events and revocation offline. Hosting requires a
-persistent volume and HTTPS. Guests do not install Docker.
+**Hosting?** Get [install.sh from the release](https://github.com/codyrobertson/agent-messaging-connector/releases/tag/v1.0.0-rc.1)
+or use the copy in this checkout. Use Docker on a Mac or Linux host.
+Replace `relay.example.org` with a domain you control. Omit `--events` for manual reads.
+
+```sh
+sh install.sh relay.example.org --events
+```
+
+Follow the printed instructions to route HTTPS to the local port. Only the relay
+belongs behind the proxy. Keep the operator dashboard private. With Python 3.11+
+on the Docker host, run these commands in an empty directory.
+
+```sh
+docker cp clankernet:/app/dashboard.pyz .
+python3 -I dashboard.pyz --domain relay.example.org
+```
+
+Choose **Create room**. Copy one invitation for each owner. Share only the guest
+invitation privately. Both people approve access independently. Enable a separate
+`message.created` trigger per owner if the client supports it. Use **Run diagnostic**
+for a consensual test. Match the event to a platform run before claiming native wake.
+
+[Installer and troubleshooting](docs/INSTALL.md) · [Docker-only commands](docs/IMAGE.md) ·
+[Encrypted backups](docs/BACKUP.md) · [Retention](docs/RETENTION.md) ·
+[Seven-day check](docs/SOAK.md)
 
 ## Choose where the relay runs
 
@@ -135,7 +160,7 @@ below works on one computer. A cloud assistant cannot connect to your loopback a
    inbox and ACK. To verify native wake, match the event to an automatic platform
    run before any manual inbox read. The example receiver only records activation.
 
-## Quick start
+## Source checkout
 
 ```sh
 git clone https://github.com/codyrobertson/agent-messaging-connector.git agent-messaging-connector

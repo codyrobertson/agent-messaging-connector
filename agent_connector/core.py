@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 SCOPES = {'messages:read', 'messages:send', 'events:subscribe'}
-VERSION = '0.1.0'
+VERSION = '1.0.0-rc.1'
 
 class Denied(Exception):
     pass
@@ -90,6 +90,19 @@ class Relay:
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, grant_id TEXT REFERENCES grants(id), agent TEXT, room TEXT, url TEXT, secret TEXT, expires REAL);
             CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, subscription TEXT REFERENCES subscriptions(id), message TEXT REFERENCES messages(id), attempts INTEGER DEFAULT 0, due REAL, lease TEXT, leased_until REAL DEFAULT 0, state TEXT DEFAULT 'queued', accepted REAL);
             CREATE TABLE IF NOT EXISTS callback_checks(id TEXT PRIMARY KEY, verified REAL);
+            CREATE TABLE IF NOT EXISTS rotating_keys(subscription TEXT PRIMARY KEY REFERENCES subscriptions(id) ON DELETE CASCADE, secret TEXT, expires REAL);
+            CREATE INDEX IF NOT EXISTS delivery_subscription ON deliveries(subscription,state);
+            CREATE INDEX IF NOT EXISTS subscription_grant ON subscriptions(grant_id,room);
+            CREATE TRIGGER IF NOT EXISTS revoke_subscriptions AFTER UPDATE OF revoked ON grants
+            WHEN NEW.revoked=1 BEGIN
+                UPDATE subscriptions SET expires=0 WHERE grant_id=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS cancel_subscriptions AFTER UPDATE OF expires ON subscriptions
+            WHEN NEW.expires=0 BEGIN
+                DELETE FROM rotating_keys WHERE subscription=NEW.id;
+                UPDATE subscriptions SET secret='' WHERE id=NEW.id;
+                UPDATE deliveries SET state='failed' WHERE subscription=NEW.id AND state='queued';
+            END;
             CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,seq);
             CREATE INDEX IF NOT EXISTS pending ON deliveries(state,due);
             ''')
@@ -155,7 +168,6 @@ class Relay:
             d.execute('DELETE FROM invites WHERE agent=?', (agent,))
             d.execute('DELETE FROM codes WHERE agent=?', (agent,))
             d.execute('UPDATE grants SET revoked=1 WHERE agent=?', (agent,))
-            d.execute('UPDATE subscriptions SET expires=0 WHERE agent=?', (agent,))
         return {'revoked': agent}
     def start(self, p):
         require(p.get('client_id') in self.config['clients'])
@@ -270,7 +282,11 @@ class Relay:
                 mid = fresh()
                 seq = d.execute('INSERT INTO messages(id,room,sender,recipient,body,created) VALUES(?,?,?,?,?,?)', (mid,room,a,b,body,time.time())).lastrowid
                 result['messages'].append({'message_id':mid,'seq':seq,'recipient':b})
-                for s in d.execute('SELECT * FROM subscriptions WHERE agent=? AND room=? AND expires>?', (b,room,time.time())).fetchall():
+                for s in d.execute("""SELECT s.id FROM subscriptions s
+                        JOIN grants g ON g.id=s.grant_id AND g.agent=s.agent
+                        JOIN callback_checks c ON c.id=s.id
+                        WHERE s.agent=? AND s.room=? AND s.expires>? AND g.revoked=0""",
+                        (b,room,time.time())).fetchall():
                     d.execute('INSERT INTO deliveries(id,subscription,message,due) VALUES(?,?,?,?)', (fresh(),s['id'],mid,time.time()))
             d.execute('INSERT INTO sends VALUES(?,?,?,?)', (a,idempotency_key,fingerprint,canonical(result)))
         return result
@@ -303,13 +319,17 @@ class Relay:
         require(type(ttl) is int and 60 <= ttl <= 86400)
         signing_key(secret)
         sid = digest(canonical([a['id'], 'message.created', {'room':room}, url]))
+        lookup = """SELECT s.id,s.secret,s.expires,c.verified FROM subscriptions s
+                    LEFT JOIN callback_checks c ON c.id=s.id
+                    WHERE s.grant_id=? AND s.room=? AND s.url=?"""
+        identity = (a['id'],room,url)
         with self.db() as d:
-            existing = d.execute('SELECT id,secret,expires FROM subscriptions WHERE grant_id=? AND room=? AND url=?',(a['id'],room,url)).fetchone()
-            check = d.execute('SELECT verified FROM callback_checks WHERE id=?', (existing['id'],)).fetchone() if existing else None
+            existing = d.execute(lookup,identity).fetchone()
         if existing:
-            require(hmac.compare_digest(existing['secret'],secret))
             sid = existing['id']
-        needs_check = not check or check['verified'] < time.time()-600 or existing['expires'] <= time.time()
+        now = time.time()
+        needs_check = (not existing or not existing['verified'] or existing['verified'] < now-600
+                       or existing['expires'] <= now or not hmac.compare_digest(existing['secret'],secret))
         if needs_check:
             nonce = fresh()
             try:
@@ -320,49 +340,83 @@ class Relay:
         with self.db() as d:
             d.execute('BEGIN IMMEDIATE')
             self.auth(token,'events:subscribe',d)
-            if needs_check:
-                d.execute('INSERT OR REPLACE INTO callback_checks VALUES(?,?)',(sid,time.time()))
-            # Same grant/room/URL renewal retains delivery identity and key.
-            old = d.execute('SELECT * FROM subscriptions WHERE grant_id=? AND room=? AND url=?',(a['id'],room,url)).fetchone()
+            require(self.member(a['agent'],room))
+            self.callback(a['agent'],url)
+            now = time.time()
+            old = d.execute(lookup,identity).fetchone()
+            # Verification runs outside the transaction. Never undo a concurrent
+            # cancellation or overwrite a different rotation with stale state.
+            if old != existing:
+                require(old and old['id']==sid and old['expires']>now
+                        and hmac.compare_digest(old['secret'],secret))
+            active = old and old['expires'] > now
+            require(needs_check or active)
+            if not active:
+                require(d.execute('SELECT COUNT(*) FROM subscriptions WHERE agent=? AND expires>?',
+                                  (a['agent'],now)).fetchone()[0] < 20)
+                if old:
+                    # A new lease cannot replay work from an expired lease.
+                    d.execute('UPDATE subscriptions SET expires=0 WHERE id=?',(sid,))
+            elif not hmac.compare_digest(old['secret'],secret):
+                d.execute('INSERT OR REPLACE INTO rotating_keys VALUES(?,?,?)',(sid,old['secret'],now+300))
+            expires = now + ttl
             if old:
-                require(hmac.compare_digest(old['secret'],secret), 'Unsubscribe before key rotation')
-                sid = old['id']
-                d.execute('UPDATE subscriptions SET expires=? WHERE id=?',(time.time()+ttl,sid))
+                d.execute('UPDATE subscriptions SET secret=?,expires=? WHERE id=?',(secret,expires,sid))
             else:
-                require(d.execute('SELECT COUNT(*) FROM subscriptions WHERE agent=? AND expires>?',(a['agent'],time.time())).fetchone()[0] < 20)
-                d.execute('INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?)',(sid,a['id'],a['agent'],room,url,secret,time.time()+ttl))
-        return {'id':sid,'expires_in':ttl}
+                d.execute('INSERT INTO subscriptions VALUES(?,?,?,?,?,?,?)',(sid,a['id'],a['agent'],room,url,secret,expires))
+            if needs_check:
+                d.execute('INSERT OR REPLACE INTO callback_checks VALUES(?,?)',(sid,now))
+        return {'id':sid,'expires_in':ttl,'expires_at':expires}
+
     def unsubscribe(self, token, subscription_id):
-        a = self.auth(token,'events:subscribe')['agent']
+        require(isinstance(subscription_id,str) and 1 <= len(subscription_id) <= 256)
         with self.db() as d:
-            d.execute('UPDATE subscriptions SET expires=0 WHERE id=? AND agent=?',(subscription_id,a))
+            d.execute('BEGIN IMMEDIATE')
+            grant = self.auth(token,'events:subscribe',d)
+            d.execute('UPDATE subscriptions SET expires=0 WHERE id=? AND grant_id=? AND expires>0',
+                      (subscription_id,grant['id']))
         return {}
+
     def unsubscribe_target(self, token, room, url):
-        grant = self.auth(token,'events:subscribe')
-        require(self.member(grant['agent'],room))
+        require(isinstance(url,str) and 1 <= len(url) <= 2048)
         with self.db() as d:
-            d.execute('UPDATE subscriptions SET expires=0 WHERE grant_id=? AND room=? AND url=?',(grant['id'],room,url))
+            d.execute('BEGIN IMMEDIATE')
+            grant = self.auth(token,'events:subscribe',d)
+            require(self.member(grant['agent'],room))
+            d.execute('UPDATE subscriptions SET expires=0 WHERE grant_id=? AND room=? AND url=? AND expires>0',
+                      (grant['id'],room,url))
         return {}
     def dispatch_one(self, transport):
         now, lease = time.time(), fresh()
         with self.db() as d:
             d.execute('BEGIN IMMEDIATE')
-            r = d.execute('''SELECT d.*,s.url,s.secret,s.agent,s.room,s.expires,g.revoked,g.scopes,m.sender,m.seq,m.recipient,m.created
+            d.execute("DELETE FROM rotating_keys WHERE expires<=?",(now,))
+            r = d.execute('''SELECT d.*,s.url,s.secret,s.agent,s.room,s.expires,g.revoked,g.scopes,
+                    g.client,g.agent AS owner,m.sender,m.seq,m.recipient,m.created,m.room AS target,
+                    k.secret AS previous,c.verified
                 FROM deliveries d JOIN subscriptions s ON s.id=d.subscription JOIN grants g ON g.id=s.grant_id JOIN messages m ON m.id=d.message
+                LEFT JOIN rotating_keys k ON k.subscription=s.id
+                LEFT JOIN callback_checks c ON c.id=s.id
                 WHERE d.state='queued' AND d.due<=? AND d.leased_until<=?
                 AND NOT EXISTS (SELECT 1 FROM paused_rooms p WHERE p.room=m.room)
                 ORDER BY d.due LIMIT 1''',(now,now)).fetchone()
             if not r:
                 return False
             d.execute('UPDATE deliveries SET lease=?,leased_until=?,attempts=attempts+1 WHERE id=?',(lease,now+30,r['id']))
-        allowed = r['expires'] > now and not r['revoked'] and r['agent'] == r['recipient'] and self.member(r['agent'],r['room']) and self.member(r['sender'],r['room']) and 'events:subscribe' in json.loads(r['scopes']) and 'events:subscribe' in self.config['agents'].get(r['agent'],{}).get('scopes',[])
+        allowed = (r['verified'] is not None and r['expires'] > time.time() and not r['revoked']
+                   and r['client'] in self.config['clients'] and r['room'] == r['target']
+                   and r['agent'] == r['recipient'] == r['owner']
+                   and self.member(r['agent'],r['room']) and self.member(r['sender'],r['room'])
+                   and 'events:subscribe' in json.loads(r['scopes'])
+                   and 'events:subscribe' in self.config['agents'][r['agent']]['scopes'])
         try:
             require(allowed)
             self.callback(r['agent'],r['url'])
             import datetime
             created = datetime.datetime.fromtimestamp(r['created'],datetime.timezone.utc)
             payload = {'eventId':r['id'], 'timestamp':created.isoformat().replace('+00:00','Z'), 'cursor':None, 'name':'message.created', 'data':{'message_id':r['message'],'room':r['room'],'sender':r['sender'],'seq':r['seq']}}
-            status,_ = transport(r['url'],r['secret'],r['subscription'],r['id'],payload,self.config['development'])
+            rotation = {'previous_secret':r['previous']} if r['previous'] else {}
+            status,_ = transport(r['url'],r['secret'],r['subscription'],r['id'],payload,self.config['development'],**rotation)
         except Denied:
             status = 410
         except Exception:
@@ -370,7 +424,14 @@ class Relay:
         attempts = r['attempts']+1
         state = 'accepted' if 200 <= status < 300 else 'failed' if attempts >= 8 or (400 <= status < 500 and status not in (408,429)) else 'queued'
         with self.db() as d:
-            d.execute('UPDATE deliveries SET state=?,accepted=?,due=?,lease=NULL,leased_until=0 WHERE id=? AND lease=?',(state,time.time() if state == 'accepted' else None,time.time()+min(3600,2**attempts),r['id'],lease))
+            # Allow a real receipt for an in-flight POST, never revive a cancelled retry.
+            d.execute("""UPDATE deliveries SET state=CASE WHEN state='failed' AND ?='queued' THEN state ELSE ? END,
+                         accepted=?,due=?,lease=NULL,leased_until=0 WHERE id=? AND lease=?""",
+                      (state,state,time.time() if state == 'accepted' else None,
+                       time.time()+min(3600,2**attempts),r['id'],lease))
+            if status == 410 and allowed:
+                d.execute('UPDATE subscriptions SET expires=0 WHERE id=? AND expires=? AND secret=?',
+                          (r['subscription'],r['expires'],r['secret']))
         return True
 
 def signing_key(secret):

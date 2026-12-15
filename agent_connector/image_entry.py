@@ -21,6 +21,11 @@ Point an HTTPS reverse proxy at 127.0.0.1:8080. Use a new volume.
   docker exec clankernet clankernet export host
   docker exec clankernet clankernet export party
 
+Optional local dashboard on Mac or Linux with Python 3.11+ and Docker.
+In a fresh directory, copy the launcher from your trusted container:
+  docker cp clankernet:/app/dashboard.pyz .
+  python3 -I dashboard.pyz --domain relay.example.org
+
 Wait for healthy status first. Export prints a private file copy command.
 Share only the party file with the verified guest. Keys expire in ten minutes.
 Use the /join page and authorize separately. Never paste keys into an agent.
@@ -61,7 +66,7 @@ def main():
     redirect = os.environ.get("CLANKER_REDIRECT")
     if not redirect:
         try:
-            redirects = cimd.fetch(CHATGPT_CLIENT)["redirect_uris"]
+            redirects = cimd.startup_fetch(CHATGPT_CLIENT)["redirect_uris"]
         except Exception:
             raise SystemExit("Cannot read ChatGPT OAuth metadata. Hosting needs working DNS and outbound HTTPS. For offline proof run check.") from None
         if not isinstance(redirects, list) or len(redirects) != 1:

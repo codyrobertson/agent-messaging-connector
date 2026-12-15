@@ -1,5 +1,6 @@
 """Read-only metadata for the authenticated two-person operator dashboard."""
 
+import json
 import time
 
 
@@ -48,21 +49,35 @@ JOIN subscriptions s ON s.id=d.subscription AND s.room=:room AND s.agent=m.recip
 """
 
 
-def _agent(db, role, agent, room, now):
-    grant, first_expiry = db.execute(
-        """SELECT MAX(t.expires), MIN(t.expires)
-           FROM grants g JOIN tokens t ON t.grant_id=g.id
-           WHERE g.agent=? AND g.revoked=0 AND t.used=0 AND t.expires>?""",
-        (agent, now),
-    ).fetchone()
-    subscription = db.execute(
-        """SELECT MIN(s.expires) FROM subscriptions s
+def _agent(db, role, agent, room, now, config):
+    # An expired grant still blocks rekey. An approved OAuth request also
+    # reserves its role until the platform exchanges the code or it expires.
+    grants = db.execute(
+        """SELECT g.client, g.scopes, MAX(t.expires), MIN(t.expires)
+           FROM grants g LEFT JOIN tokens t
+             ON t.grant_id=g.id AND t.used=0 AND t.expires>?
+           WHERE g.agent=? AND g.revoked=0 GROUP BY g.id""",
+        (now, agent),
+    ).fetchall()
+    valid = [row for row in grants if row[0] in config["clients"] and row[2]]
+    grant = max((row[2] for row in valid), default=None)
+    first_expiry = min((row[3] for row in valid), default=None)
+    allowed = set(config["agents"][agent]["scopes"])
+    permissions = sorted(allowed.intersection(*(json.loads(row[1]) for row in valid))) if valid else []
+    approval = db.execute(
+        "SELECT MAX(expires) FROM codes WHERE agent=? AND expires>?", (agent, now)
+    ).fetchone()[0]
+    count, subscription, verified = db.execute(
+        """SELECT COUNT(*), MIN(s.expires), MAX(c.verified) FROM subscriptions s
            JOIN grants g ON g.id=s.grant_id AND g.agent=s.agent
            JOIN callback_checks c ON c.id=s.id
            WHERE s.room=? AND s.agent=? AND g.revoked=0 AND s.expires>?
            AND c.verified IS NOT NULL""",
         (room, agent, now),
-    ).fetchone()[0]
+    ).fetchone()
+    # Refresh the view at warning boundaries even when no relay event fires.
+    attention = [deadline - lead for deadline, lead in ((subscription, 3600), (grant, 86400))
+                 if deadline and deadline - lead > now]
     invite = db.execute(
         "SELECT MAX(expires) FROM invites WHERE agent=? AND expires>?", (agent, now)
     ).fetchone()[0]
@@ -74,8 +89,11 @@ def _agent(db, role, agent, room, now):
     return dict(
         role=role, id=agent, connected=grant is not None, subscribed=subscription is not None,
         subscriptionExpires=subscription, inviteExpires=invite, grantExpires=grant,
-        lastSent=sent, lastAck=ack,
-    ), (first_expiry, subscription, invite)
+        lastSent=sent, lastAck=ack, approvalExpires=approval, permissions=permissions,
+        grantBlocked=bool(grants and not valid), grantDue=bool(grant and grant <= now + 86400),
+        subscriptionCount=count, subscriptionVerified=verified,
+        subscriptionDue=bool(subscription and subscription <= now + 3600),
+    ), (first_expiry, subscription, invite, approval, *attention)
 
 
 def snapshot(console):
@@ -97,7 +115,7 @@ def snapshot(console):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         for agent, role in roles.items():
-            summary, expiries = _agent(db, role, agent, room, now)
+            summary, expiries = _agent(db, role, agent, room, now, relay.config)
             result["agents"].append(summary)
             for expiry in expiries:
                 if expiry is not None:

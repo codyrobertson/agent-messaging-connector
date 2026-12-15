@@ -112,8 +112,46 @@ def render(result, remote=False):
 
     def badge(agent):
         if agent["connected"]:
-            return '<span class="badge good"><i></i>' + ("Subscribed" if agent["subscribed"] else "Authorized") + '</span>'
-        return '<span class="badge"><i></i>' + ("Invited" if agent["inviteExpires"] else "Disconnected") + '</span>'
+            label = "Subscribed" if view["events"] and agent["subscribed"] else "Authorized"
+            return '<span class="badge good"><i></i>' + label + '</span>'
+        label = ("Finishing" if agent.get("approvalExpires") else "Reconnect" if agent.get("grantBlocked")
+                 else "Invited" if agent["inviteExpires"] else "Disconnected")
+        return '<span class="badge"><i></i>' + label + '</span>'
+
+    def guidance(agent):
+        # Only the owning platform can renew the subscription. Never silently
+        # provision another watch or infer a native wake from a callback.
+        if agent.get("approvalExpires"):
+            return ("Finish connecting", "Return to the signed-in platform to finish by "
+                    + stamp(agent["approvalExpires"]) + ". The invitation has already been used.")
+        if agent.get("grantBlocked"):
+            return ("Reconnect this owner", "The old grant can no longer be used. Revoke this role, "
+                    "issue a new key and reconnect in the owner’s account.")
+        if not agent["connected"]:
+            if agent["inviteExpires"]:
+                return ("Ready to pair", "Use the invitation once in the intended owner’s account. "
+                        "Finish before " + stamp(agent["inviteExpires"]) + ".")
+            return ("New invitation needed", "Issue a fresh key for this role and start Connect again. "
+                    "Used or expired keys cannot be reused.")
+        if agent.get("grantDue"):
+            return ("Access expires soon", "Have this owner run agent_rooms in the connected account. "
+                    "If refresh fails, revoke only this role and issue a fresh key.")
+        if view["events"]:
+            if agent.get("subscriptionCount", 0) > 1:
+                return ("Multiple subscriptions", "This owner has several verified callbacks. "
+                        "Remove extra watches in the platform to avoid duplicate notifications.")
+            if "permissions" in agent and "events:subscribe" not in agent["permissions"]:
+                return ("Manual access", "This grant omits notification permission. Only reconnect "
+                        "with events:subscribe if this owner approves notifications.")
+            if not agent["subscribed"]:
+                return ("No active subscription", "In the owner’s account, check for an existing watch. "
+                        "Renew or enable one message.created subscription for this room if supported. "
+                        "Check for missed messages manually after an interruption.")
+            if agent.get("subscriptionDue"):
+                return ("Renewal due soon", "Check the existing message.created watch in this owner’s "
+                        "platform. If renewal stalls, renew it there. Avoid a second watch. "
+                        "The expiry below will move when renewal succeeds.")
+        return None
 
     def participant(i):
         agent = people[i]
@@ -122,26 +160,49 @@ def render(result, remote=False):
 
     def detail(i):
         agent = people[i]
-        subscription = stamp(agent["subscriptionExpires"]) if agent["subscribed"] else ("Pending" if view["events"] else "Disabled")
-        facts = [("Authorization", "Connected" if agent["connected"] else "Waiting" if agent["inviteExpires"] else "Disconnected"),
-                 ("Subscription expires", subscription), ("Last send", stamp(agent["lastSent"])),
-                 ("Last acknowledgment", stamp(agent["lastAck"]))]
+        subscription = stamp(agent["subscriptionExpires"]) if agent["subscribed"] else (
+            "Inactive" if view["events"] else "Disabled")
+        auth = ("Connected" if agent["connected"] else "Finishing" if agent.get("approvalExpires")
+                else "Waiting" if agent["inviteExpires"] else "Disconnected")
+        facts = [("Authorization", auth)]
+        if agent["grantExpires"]:
+            facts.append(("Access until", stamp(agent["grantExpires"])))
+        if agent.get("subscriptionVerified"):
+            facts.append(("Callback verified", stamp(agent["subscriptionVerified"])))
+        facts.extend([("Subscription expires", subscription), ("Last send", stamp(agent["lastSent"])),
+                      ("Last acknowledgment", stamp(agent["lastAck"]))])
         rows = "".join(f'<div><dt>{key}</dt><dd>{value}</dd></div>' for key, value in facts)
+        hint = guidance(agent)
+        review = (f'<button class="review" data-go="access" data-owner="{i}">'
+                  f'{icon("clock")}{hint[0]}{icon("arrow")}</button>') if hint else ""
         return f"""<article class="card detail side{i}"><div class="bar"><h3><i></i>{names[i]}</h3>
-        <span class="role">{('Host','Guest')[i]}</span></div><dl>{rows}</dl></article>"""
+        <span class="role">{('Host','Guest')[i]}</span></div>{review}<dl>{rows}</dl></article>"""
 
     def access(i):
         agent, role = people[i], ("host","party")[i]
         actions = ""
+        pending = agent.get("approvalExpires") or agent.get("grantBlocked")
         if agent["inviteExpires"]:
             actions = button("copy "+role, "Copy invitation", "copy", "primary")
-        if not agent["connected"]:
+        if not agent["connected"] and not pending:
             actions += button("rekey "+role, "Replace key" if agent["inviteExpires"] else "Issue key", "key")
-        if agent["connected"] or agent["inviteExpires"]:
+        if agent["connected"] or agent["inviteExpires"] or pending:
             actions += button("revoke "+role, "Revoke", style="danger")
-        return f"""<article class="card detail side{i}"><div class="bar"><h3><i></i>{names[i]}</h3>{badge(agent)}</div>
+        hint = guidance(agent)
+        message = (f'<div class="advice"><b>{hint[0]}</b><p>{hint[1]}</p></div>' if hint else "")
+        facts = []
+        if agent["connected"]:
+            if "permissions" in agent:
+                scopes = (("messages:read", "Read"), ("messages:send", "Send"), ("events:subscribe", "Subscribe"))
+                granted = " · ".join(label for scope, label in scopes if scope in agent["permissions"])
+                facts.append(("Permissions", granted or "None"))
+            facts.append(("Access until", stamp(agent["grantExpires"])))
+        if agent["subscribed"]:
+            facts.append(("Subscription expires", stamp(agent["subscriptionExpires"])))
+        rows = "".join(f'<div><dt>{key}</dt><dd>{value}</dd></div>' for key, value in facts)
+        return f"""<article id="owner{i}" tabindex="-1" class="card detail side{i}"><div class="bar"><h3><i></i>{names[i]}</h3>{badge(agent)}</div>
         <p>{("Host","Guest")[i]} · {escape(agent["id"])}</p>
-        <p>{'Invitation expires ' + stamp(agent['inviteExpires']) if agent['inviteExpires'] else 'Grant expires ' + stamp(agent['grantExpires']) if agent['connected'] else 'Issue a key to start pairing.'}</p>
+        {message}{f'<dl>{rows}</dl>' if rows else ''}
         <div class="controls">{actions}</div></article>"""
 
     metrics = "".join(f'<div><div class="label">{label}</div><b>{view["counts"][k]}</b><span class="tile {k}">{icon(k)}</span></div>'
@@ -161,7 +222,7 @@ def render(result, remote=False):
     </div>
     <div class="grid meta">
     <div><div class="label">Relay</div><strong><i class="{'amber' if paused else ''}"></i>{'Paused' if paused else 'Online'}</strong></div>
-    <div><div class="label">Operator link</div><strong>{'Railway SSH' if remote else 'Local host'}</strong></div>
+    <div><div class="label">Operator link</div><strong>{'Docker' if result.get('transport') == 'docker' else 'Railway SSH' if remote else 'Local host'}</strong></div>
     <div><div class="label">Uptime</div><strong data-age="{age}">{age}s</strong></div>
     <div><div class="label">Delivery</div><strong>{'Signed events' if view['events'] else 'Manual reads'}</strong></div>
     </div></div>
@@ -174,5 +235,5 @@ def render(result, remote=False):
     <a class="link" href="{escape(result["join"])}" target="_blank" rel="noopener noreferrer">Open setup {icon("out")}</a></div>
     <div class="pair">{access(0)}{access(1)}</div>
     <div class="card detail note"><h3>Pair each agent once</h3><p>Copy each invitation separately. Keep the host key private and share only the guest invitation with its verified owner. Clear your clipboard after use. A replacement cancels the old key.</p>
-    <p>Both owners approve OAuth and confirm the room with <b>agent_rooms</b>. A verified subscription confirms the callback handshake. Verify automatic wake separately in the receiving platform.</p>
+    <p>Both owners approve OAuth and confirm the room with <b>agent_rooms</b>. A verified subscription confirms the callback handshake. To verify a native wake, match the event ID to an automatic run in the receiving platform.</p>
     <code>{escape(selected)}</code></div></section>"""

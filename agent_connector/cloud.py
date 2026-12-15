@@ -15,6 +15,7 @@ from .host import CHATGPT_CLIENT, Console, JOIN_HASH, join_page
 from .panel import perform
 from .server import build_server
 from .setup import save
+from .operations import Operations
 from .webhooks import post
 
 
@@ -97,6 +98,8 @@ def serve(env, root):
                 except OSError:
                     pass  # A disconnected operator must check status before retrying.
 
+        operations = Operations(console.relay)
+
         def deliver():
             cleanup = 0
             while not stop.is_set():
@@ -108,7 +111,9 @@ def serve(env, root):
                                 path.unlink(missing_ok=True)
                     cleanup = time.monotonic() + 30
                 try:
-                    if not console.relay.dispatch_one(post):
+                    sent = console.relay.dispatch_one(post)
+                    operations.tick()
+                    if not sent:
                         stop.wait(.5)
                 except Exception:
                     stop.wait(2)
@@ -119,7 +124,7 @@ def serve(env, root):
             def ready():
                 with console.relay.db() as db:
                     db.execute("SELECT 1 FROM grants LIMIT 1")
-                return worker.is_alive() and not stop.is_set()
+                return worker.is_alive() and operations.healthy() and not stop.is_set()
 
             public.ready = ready
             public.scopes = SCOPES if events else SCOPES - {"events:subscribe"}
@@ -130,7 +135,7 @@ def serve(env, root):
             threading.Thread(target=ops.serve_forever, daemon=True).start()
             public.timeout = .5
             try:
-                while not stop.is_set() and worker.is_alive():
+                while not stop.is_set() and worker.is_alive() and operations.healthy():
                     public.handle_request()
                 require(stop.is_set(), "worker_stopped")
             finally:

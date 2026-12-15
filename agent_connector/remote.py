@@ -1,4 +1,4 @@
-"""Operator-only stream over an authenticated Railway SSH session."""
+"""Private operator stream over Docker exec or authenticated Railway SSH."""
 import argparse
 import json
 import os
@@ -61,7 +61,7 @@ def sanitized(result, command, room, origin):
 
 @contextmanager
 def channel(cmd):
-    """Serialize one request per persistent SSH stream. Never replay on failure."""
+    """Serialize one request per persistent operator stream. Never replay on failure."""
     lock = threading.Lock()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
@@ -88,7 +88,7 @@ def channel(cmd):
                     return data
                 except (OSError, ValueError, EOFError, RecursionError):
                     proc.terminate()
-                    raise Denied("SSH interrupted. Reopen and check status before retrying.") from None
+                    raise Denied("Operator connection interrupted. Reopen and check status before retrying.") from None
 
         try:
             yield request
@@ -105,23 +105,53 @@ def main():
     origin = "https://" + _public_domain(args.domain)
     cmd = ["railway", "ssh", "-p", args.project, "-e", args.environment, "-s", args.service,
            "--", "python", "-B", "-u", "-m", "agent_connector.remote"]
+    launch(cmd, origin, args.check, "railway")
+
+
+def docker_main():
+    parser = argparse.ArgumentParser(
+        description="Open the private dashboard for your trusted Docker relay on this computer.")
+    parser.add_argument("--container", default="clankernet", help="Docker container name")
+    parser.add_argument("--domain", required=True, help="Expected HTTPS hostname, without scheme or path")
+    parser.add_argument("--check", action="store_true", help="Verify local control access and exit")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.container):
+        parser.error("Use a valid Docker container name.")
+    # No mounted Docker socket or operator port. Keep exec noninteractive with
+    # separate stdin/stdout pipes so handoffs are never echoed to the terminal.
+    cmd = ["docker", "exec", "-i", "--user", "65532:65532", args.container,
+           "python", "-B", "-u", "-m", "agent_connector.remote"]
+    try:
+        origin = "https://" + _public_domain(args.domain)
+        launch(cmd, origin, args.check, "docker")
+    except (Denied, OSError, EOFError, KeyboardInterrupt, KeyError, TypeError):
+        sys.exit("Check Docker access, container name, relay health and domain. "
+                 "Use --check before retrying any action.")
+
+
+def launch(cmd, origin, check, transport):
     with channel(cmd) as actions:
         def call(command, room, names=None):
             payload = dict(origin=origin, command=command, room=room)
             if names is not None:
                 payload["names"] = names
-            return sanitized(actions(payload), command, room, origin)
+            result = sanitized(actions(payload), command, room, origin)
+            result["transport"] = transport
+            return result
 
         call("status", "")
         print("Operator connection verified for " + origin, flush=True)
-        if args.check:
+        if check:
             return
 
         # Waiting for a change must never block the command stream.
         with channel(cmd) as watches:
             def watch(revision, timeout):
-                result = watches(dict(origin=origin, command="watch",
-                                      revision=revision, timeout=timeout))
+                # A reconnect must not wait behind the previous, closing long poll.
+                # Only use the action channel for an immediate revision read.
+                stream = actions if revision == -1 else watches
+                result = stream(dict(origin=origin, command="watch", revision=revision,
+                                     timeout=0 if revision == -1 else timeout))
                 require(set(result) == {"revision"} and type(result["revision"]) is int,
                         "Invalid watch response.")
                 return result["revision"]

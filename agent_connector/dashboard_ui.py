@@ -46,6 +46,11 @@ button.primary:hover{background:#17604f;border-color:#17604f}button.danger{color
 .section-title{margin:29px 1px 15px}h2,h3{letter-spacing:-.04em;line-height:1.25;font-size:21px}h3{gap:11px;font-size:19px}.link{padding:8px 1px;font-size:14px;gap:6px;color:#176956}.link:hover{text-decoration:underline;background:none}.link .ico{width:17px}
 .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.detail{padding:24px 26px}.detail h3 i{width:12px;height:12px;background:#2dac92}.side1 h3 i{background:#9675dc}.role{font-size:12px;padding:5px 11px}dl{margin-top:15px;font-size:14px}dl>div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #ecf0ee}dl>div:last-child{border:0;padding-bottom:0}dt,p,li{color:var(--muted)}dd{font-weight:600;text-align:right}
 p{margin-top:12px;overflow-wrap:anywhere}.detail .controls,.note,ul{margin-top:21px}code{display:block;font-size:13px;overflow-wrap:anywhere;margin-top:16px;color:var(--muted)}ul{padding:0}li{border-top:1px solid var(--line);display:flex;gap:13px;align-items:center;padding:15px 0}li div{overflow-wrap:anywhere}li b{color:var(--ink)}li time{margin-left:auto;white-space:nowrap;font-size:13px}.blank{text-align:center;margin:34px auto 42px;max-width:510px;padding:0 22px}
+.review,.advice{display:flex;align-items:center;gap:8px;background:#fff7e8;color:#835017;border-radius:12px;padding:11px 14px;font-size:14px;line-height:1.42;margin-top:17px;width:100%;text-align:left}
+.review:hover{background:#ffefd4}.review .ico{width:17px;height:17px}.review .ico:last-child{margin-left:auto}
+.advice{display:block;padding:15px 16px}.advice p{margin-top:4px;color:#704b22}
+[data-page="access"] article{scroll-margin-block:20px}
+[data-page="access"] article:focus{outline:3px solid #318572;outline-offset:3px}
 dialog{border:1px solid var(--line);max-width:min(520px,94vw);padding:26px;border-radius:22px;color:var(--ink);box-shadow:0 18px 110px #102f2940}dialog::backdrop{background:#13393153;backdrop-filter:blur(5px)}dialog .controls{justify-content:flex-end;margin-top:24px}dialog label{display:block;font-size:14px;margin:16px 0 6px}input{width:100%;border:1px solid #c8dad2;border-radius:10px;padding:11px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:50vh;overflow:auto;font:14px/1.55 system-ui;margin-top:18px;background:var(--wash);padding:15px;border-radius:12px}
 #toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);border-radius:13px;background:#143e35;color:white;max-width:94vw;width:max-content;font-size:14px;padding:13px 20px;box-shadow:0 8px 36px #0f332631;z-index:3}#toast:empty{display:none}
 @media(max-width:1000px){.metrics .tile{height:28px;width:28px;border-radius:9px;top:74%;right:15px}.metrics .ico{width:16px}.wrap,main{width:94%}.pair{gap:12px}.detail{padding:20px}.controls button{padding:10px 12px}.live{font-size:0;gap:0}.brand{font-size:19px}nav button{padding:10px 13px}}
@@ -160,7 +165,8 @@ async function action(command="status",target=room,names=null){
         if(clock)started=Date.now()-Number(clock.dataset.age)*1000;
         show(command==="room"?"access":old===room?page:"overview");
         if(!dialog.open&&command==="status"&&old===room&&focus!==document.body){
-            if(cmd)view.querySelector('[data-command="'+CSS.escape(cmd)+'"]')?.focus({preventScroll:true});
+            if(focus.dataset.owner)view.querySelector('[data-owner="'+CSS.escape(focus.dataset.owner)+'"]')?.focus({preventScroll:true});
+            else if(cmd)view.querySelector('[data-command="'+CSS.escape(cmd)+'"]')?.focus({preventScroll:true});
             else if(id)document.getElementById(id)?.focus({preventScroll:true});
         }
         if(command==="test")modal("test","Connection diagnostic","No message was sent. Check each recipient’s platform history for automatic activation.","Check again",data.proof);
@@ -183,7 +189,15 @@ async function action(command="status",target=room,names=null){
 document.addEventListener("click",e=>{
     const b=e.target.closest("button");
     if(!b||closing)return;
-    if(b.dataset.go){show(b.dataset.go);window.scrollTo(0,0);return;}
+    if(b.dataset.go){
+        show(b.dataset.go);
+        if(b.dataset.owner){
+            const card=document.getElementById("owner"+b.dataset.owner);
+            card.focus({preventScroll:true});
+            card.scrollIntoView({block:"nearest"});
+        }else window.scrollTo(0,0);
+        return;
+    }
     if(b.id==="cancel"){dialog.close();return;}
     if(b.id==="confirm"){
         const pair=currentDialog==="rename"?[$("#a").value.trim(),$("#b").value.trim()]:null;
@@ -204,16 +218,27 @@ document.addEventListener("click",e=>{
     if(cmd==="room"&&room){modal(cmd,"Create a separate room?","Two new identities and one-use invitations will be issued. Existing rooms stay connected.","Create room");return;}
     if(cmd==="pause"){modal(cmd,"Pause this room?","New sends will be rejected. Queued events will wait. In-flight deliveries may finish. Reading and acknowledgment stay available.","Pause relay");return;}
     if(cmd==="resume"){modal(cmd,"Resume this room?","New sends will be allowed and queued deliveries can resume.","Resume relay");return;}
+    if(cmd.startsWith("rekey ") && b.textContent.trim()==="Issue key"){
+        const who=cmd.endsWith("host")?"host":"guest";
+        modal(cmd,"Issue a "+who+" key?","Copy the one-use invitation within ten minutes. Only the intended owner should see it.","Issue key");
+        return;
+    }
     if(/^(revoke|rekey) /.test(cmd)){
         const revoke=cmd.startsWith("revoke");
         const who=cmd.endsWith("host")?"host":"guest";
         modal(cmd,revoke?"Revoke "+who+" access?":"Replace the "+who+" key?",
-              revoke?"This invalidates the invitation, grants and subscription for this role. Stored messages remain.":"This cancels the previous invitation. Copy the new one within ten minutes.",
+              revoke?"This cancels pending sign-in and invalidates all access and subscriptions for this role. Stored messages remain.":"This cancels the previous invitation. Copy the new one within ten minutes.",
               revoke?"Revoke access":"Replace key");return;
     }
     if(cmd)action(cmd);
 });
-document.addEventListener("change",e=>{if(e.target.id==="rooms")action("status",e.target.value);});
+document.addEventListener("change",e=>{
+    if(e.target.id!=="rooms")return;
+    const target=e.target.value;
+    // The current controls still belong to the old room until status succeeds.
+    e.target.value=room;
+    action("status",target);
+});
 async function listen(){
     let backoff=800;
     while(!closing){

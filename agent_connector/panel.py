@@ -4,7 +4,7 @@ import secrets
 import threading
 import time
 import unicodedata
-from pathlib import Path
+from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .core import Denied
@@ -108,7 +108,7 @@ def start_panel(console=None, lock=None, *, remote=None, watch=None):
             if self.path == "/app.js":
                 return self.reply(200, JS, "text/javascript")
             if self.path in ("/orbs.js", "/three.js", "/three.LICENSE"):
-                asset = Path(__file__).with_name(self.path[1:])
+                asset = files(__package__).joinpath(self.path[1:])
                 if asset.is_file():
                     kind = "text/javascript" if self.path.endswith(".js") else "text/plain"
                     return self.reply(200, asset.read_text(encoding="utf-8"), kind)

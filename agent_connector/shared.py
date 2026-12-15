@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from .core import Denied, Relay, digest, fresh, require, validate_config
 from .server import build_server
 from .setup import HOST, ROOT, Panel, emit, save
+from .operations import Operations
 from .webhooks import post
 
 
@@ -99,12 +100,15 @@ def serve(args):
             login_file="runtime/shared/setup-code",
             external_https="check_required",
         )
+        operations = Operations(relay)
         stop = threading.Event()
 
         def worker():
             while not stop.is_set():
                 try:
-                    if not relay.dispatch_one(post):
+                    sent = relay.dispatch_one(post)
+                    operations.tick()
+                    if not sent:
                         stop.wait(0.5)
                 except Exception:
                     stop.wait(2)

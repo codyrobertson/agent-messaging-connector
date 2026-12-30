@@ -556,10 +556,10 @@ pub fn render_admin_page(public_url: &str) -> String {
         <div class="table-wrap" style="margin-bottom:16px;">
           <table>
             <thead>
-              <tr><th>Agent</th><th>Room</th><th>URL</th><th>Format</th></tr>
+              <tr><th>Agent</th><th>Room</th><th>URL</th><th>Format</th><th>Actions</th></tr>
             </thead>
             <tbody id="subs-body">
-              <tr><td colspan="4" class="muted">None active</td></tr>
+              <tr><td colspan="5" class="muted">None active</td></tr>
             </tbody>
           </table>
         </div>
@@ -574,9 +574,10 @@ pub fn render_admin_page(public_url: &str) -> String {
             <div>
               <label for="wh-format">Signature Format</label>
               <select id="wh-format">
+                <option value="auto">auto (detect from URL / key)</option>
+                <option value="bearer">bearer (Grok Bot / Cursor Automations)</option>
                 <option value="standard">standard (Standard Webhooks whsec_...)</option>
                 <option value="hmac-sha256">hmac-sha256 (X-Hub-Signature-256)</option>
-                <option value="bearer">bearer (Authorization: Bearer + HMAC)</option>
               </select>
             </div>
           </div>
@@ -771,14 +772,30 @@ pub fn render_admin_page(public_url: &str) -> String {
         var sb = document.getElementById('subs-body');
         sb.innerHTML = '';
         if (!subs.length) {{
-          sb.appendChild(el('tr', null, [el('td', {{ colspan: '4', className: 'muted', text: 'No active webhooks' }})]));
+          sb.appendChild(el('tr', null, [el('td', {{ colspan: '5', className: 'muted', text: 'No active webhooks' }})]));
         }} else {{
           subs.forEach(function (sub) {{
+            var testBtn = el('button', {{
+              type: 'button',
+              className: 'sm',
+              text: 'Test',
+              onclick: async function () {{
+                try {{
+                  var r = await api('POST', '/admin/api/webhooks/test', {{ agent: sub.agent, room: sub.room }});
+                  if (r.ok) {{
+                    showToast('Webhook OK: HTTP ' + r.http_status + ' (' + r.latency_ms + ' ms)', true);
+                  }} else {{
+                    showToast('Webhook failed: HTTP ' + r.http_status + (r.error ? ' — ' + r.error : ''), false);
+                  }}
+                }} catch (err) {{ showToast(err.message, false); }}
+              }}
+            }});
             sb.appendChild(el('tr', null, [
               el('td', {{ className: 'mono', text: sub.agent || '' }}),
               el('td', {{ className: 'mono', text: sub.room || '' }}),
               el('td', {{ className: 'mono', text: sub.url || '' }}),
-              el('td', null, [el('span', {{ className: 'badge mono', text: sub.format || 'standard' }})])
+              el('td', null, [el('span', {{ className: 'badge mono', text: sub.format || 'standard' }})]),
+              el('td', null, [testBtn])
             ]));
           }});
         }}

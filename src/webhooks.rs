@@ -1,58 +1,53 @@
+use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::crypto;
 use crate::relay::Relay;
-use crate::types::{ApiError, OAuthClient};
+use crate::types::{ApiError, OAuthClient, PendingDelivery};
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_CIMD_BYTES: usize = 32 * 1024;
 const MAX_WEBHOOK_RESP_BYTES: usize = 16 * 1024;
 const EGRESS_TIMEOUT_SECS: u64 = 8;
 const EGRESS_CONNECT_TIMEOUT_SECS: u64 = 5;
-const DISPATCHER_FALLBACK_TICK_SECS: u64 = 2;
-const OPERATOR_SYNC_INTERVAL_SECS: u64 = 10;
+const DNS_CACHE_TTL_SECS: u64 = 60;
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+const DISPATCHER_IDLE_FALLBACK_SECS: u64 = 30;
+const MAX_CONCURRENT_DELIVERIES: usize = 32;
 
 fn is_global_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    // Unspecified 0.0.0.0/8
     if o[0] == 0 {
         return false;
     }
-    // Private RFC1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
     if ip.is_private() {
         return false;
     }
-    // Carrier-grade NAT (RFC6598): 100.64.0.0/10
     if o[0] == 100 && (64..=127).contains(&o[1]) {
         return false;
     }
-    // Loopback 127.0.0.0/8
-    if ip.is_loopback() {
+    if ip.is_loopback() || ip.is_link_local() {
         return false;
     }
-    // Link-local 169.254.0.0/16
-    if ip.is_link_local() {
-        return false;
-    }
-    // IETF protocol assignments 192.0.0.0/24
     if o[0] == 192 && o[1] == 0 && o[2] == 0 {
         return false;
     }
-    // Documentation ranges: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
     if ip.is_documentation() {
         return false;
     }
-    // Benchmarking 198.18.0.0/15
     if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
         return false;
     }
-    // Multicast 224.0.0.0/4 & reserved 240.0.0.0/4 & broadcast 255.255.255.255
     if ip.is_multicast() || ip.is_broadcast() || o[0] >= 240 {
         return false;
     }
@@ -63,42 +58,28 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return false;
     }
-    // Check IPv4-mapped (::ffff:a.b.c.d)
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_global_ipv4(v4);
     }
     let s = ip.segments();
-    // IPv4-compatible deprecated ::a.b.c.d
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         return false;
     }
-    // NAT64 well-known prefix 64:ff9b::/96 -> validate embedded IPv4
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         let v4 = Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
         return is_global_ipv4(v4);
     }
-    // Unique local address (fc00::/7)
     if (s[0] & 0xfe00) == 0xfc00 {
         return false;
     }
-    // Link-local unicast (fe80::/10)
-    if (s[0] & 0xffc0) == 0xfe80 {
+    if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
         return false;
     }
-    // Deprecated site-local (fec0::/10)
-    if (s[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // Documentation (2001:db8::/32)
-    if s[0] == 0x2001 && s[1] == 0x0db8 {
-        return false;
-    }
-    // Benchmarking (2001:2::/48)
-    if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000 {
-        return false;
-    }
-    // Teredo (2001:0000::/32) and 6to4 (2002::/16) can encapsulate non-global IPv4
-    if (s[0] == 0x2001 && s[1] == 0x0000) || s[0] == 0x2002 {
+    if (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+        || (s[0] == 0x2001 && s[1] == 0x0000)
+        || s[0] == 0x2002
+    {
         return false;
     }
     true
@@ -115,13 +96,24 @@ fn is_dev_loopback(url: &Url, development: bool) -> bool {
     development && url.host_str() == Some("127.0.0.1")
 }
 
-/// Validates an outbound URL against SSRF rules and resolves DNS to globally routable addresses.
-///
-/// In `development` mode, `http://127.0.0.1[:port]/...` is permitted for local testing.
-pub async fn validate_egress_url(
-    url_str: &str,
-    development: bool,
-) -> Result<(Url, Vec<SocketAddr>), ApiError> {
+/// Infers the right webhook auth format when callers pass `"auto"` or omit it for known targets.
+pub fn infer_webhook_format(url: &str, secret: &str) -> &'static str {
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.starts_with("whsec_") {
+        return "standard";
+    }
+    if trimmed_secret.starts_with("crsr_")
+        || trimmed_secret.starts_with("Bearer ")
+        || trimmed_secret.starts_with("bearer ")
+        || url.to_ascii_lowercase().contains("api2.cursor.sh/")
+    {
+        return "bearer";
+    }
+    "hmac-sha256"
+}
+
+/// Fast syntax + IP-literal SSRF check (zero DNS/network I/O).
+pub fn validate_egress_url_syntax(url_str: &str, development: bool) -> Result<Url, ApiError> {
     if url_str.is_empty() || url_str.len() > MAX_URL_LEN {
         return Err(ApiError::bad_request(
             "invalid_url",
@@ -163,15 +155,14 @@ pub async fn validate_egress_url(
         }
     }
 
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| ApiError::bad_request("invalid_url", "URL is missing a valid port"))?;
+    if parsed.port_or_known_default().is_none() {
+        return Err(ApiError::bad_request("invalid_url", "URL is missing a valid port"));
+    }
 
-    let host = parsed
+    match parsed
         .host()
-        .ok_or_else(|| ApiError::bad_request("invalid_url", "URL is missing a host"))?;
-
-    let addrs: Vec<SocketAddr> = match host {
+        .ok_or_else(|| ApiError::bad_request("invalid_url", "URL is missing a host"))?
+    {
         Host::Ipv4(v4) => {
             if !dev_loopback && !is_global_ipv4(v4) {
                 return Err(ApiError::bad_request(
@@ -179,7 +170,6 @@ pub async fn validate_egress_url(
                     "URL IP address is not globally routable",
                 ));
             }
-            vec![SocketAddr::new(IpAddr::V4(v4), port)]
         }
         Host::Ipv6(v6) => {
             if !is_global_ipv6(v6) {
@@ -188,7 +178,6 @@ pub async fn validate_egress_url(
                     "URL IPv6 address is not globally routable",
                 ));
             }
-            vec![SocketAddr::new(IpAddr::V6(v6), port)]
         }
         Host::Domain(domain) => {
             if domain.is_empty() {
@@ -201,6 +190,31 @@ pub async fn validate_egress_url(
                     "URL host must not target localhost or local domains",
                 ));
             }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Validates an outbound URL against SSRF rules and resolves DNS to globally routable addresses.
+///
+/// In `development` mode, `http://127.0.0.1[:port]/...` is permitted for local testing.
+pub async fn validate_egress_url(
+    url_str: &str,
+    development: bool,
+) -> Result<(Url, Vec<SocketAddr>), ApiError> {
+    let parsed = validate_egress_url_syntax(url_str, development)?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| ApiError::bad_request("invalid_url", "URL is missing a valid port"))?;
+
+    let addrs: Vec<SocketAddr> = match parsed
+        .host()
+        .ok_or_else(|| ApiError::bad_request("invalid_url", "URL is missing a host"))?
+    {
+        Host::Ipv4(v4) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
+        Host::Ipv6(v6) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
+        Host::Domain(domain) => {
             let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
                 .await
                 .map_err(|e| {
@@ -234,18 +248,103 @@ pub async fn validate_egress_url(
     Ok((parsed, addrs))
 }
 
-fn build_pinned_client(url: &Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, ApiError> {
-    let mut builder = reqwest::Client::builder()
+type DnsCache = Arc<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>>;
+
+/// SSRF-safe DNS resolver with a short TTL cache so a single shared `reqwest::Client`
+/// can maintain warm HTTP/2 & TLS keep-alive pools without sacrificing DNS-rebinding safety.
+struct SsrfSafeResolver {
+    development: bool,
+    cache: DnsCache,
+}
+
+impl SsrfSafeResolver {
+    fn new(development: bool) -> Self {
+        Self {
+            development,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let development = self.development;
+        let cache = Arc::clone(&self.cache);
+
+        Box::pin(async move {
+            if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("blocked non-public host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            if let Ok(guard) = cache.lock() {
+                if let Some((inserted_at, ips)) = guard.get(&host) {
+                    if inserted_at.elapsed() < Duration::from_secs(DNS_CACHE_TTL_SECS) {
+                        let addrs: Vec<SocketAddr> =
+                            ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect();
+                        return Ok(Box::new(addrs.into_iter()) as Addrs);
+                    }
+                }
+            }
+
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+
+            if resolved.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("host '{host}' did not resolve to any address"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let mut ips = Vec::with_capacity(resolved.len());
+            for addr in &resolved {
+                let ip = addr.ip();
+                let allowed = is_global_ip(ip)
+                    || (development && ip == IpAddr::V4(Ipv4Addr::LOCALHOST));
+                if !allowed {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("host '{host}' resolved to non-public IP {ip}"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                ips.push(ip);
+            }
+
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                    let ttl = Duration::from_secs(DNS_CACHE_TTL_SECS);
+                    guard.retain(|_, (t, _)| t.elapsed() < ttl);
+                    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                        guard.clear();
+                    }
+                }
+                guard.insert(host, (Instant::now(), ips.clone()));
+            }
+
+            let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Builds a long-lived, SSRF-safe HTTP client with connection pooling, TCP_NODELAY,
+/// and cached SSRF-validated DNS resolution for native-speed webhook delivery.
+pub fn build_egress_client(development: bool) -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(SsrfSafeResolver::new(development)))
         .redirect(Policy::none())
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
         .timeout(Duration::from_secs(EGRESS_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(EGRESS_CONNECT_TIMEOUT_SECS))
-        .user_agent(format!("clankernet/{}", crate::VERSION));
-
-    if let Some(Host::Domain(domain)) = url.host() {
-        builder = builder.resolve_to_addrs(domain, addrs);
-    }
-
-    builder
+        .user_agent(format!("clankernet/{}", crate::VERSION))
         .build()
         .map_err(|e| ApiError::internal(format!("failed to build HTTP client: {e}")))
 }
@@ -289,11 +388,12 @@ fn is_json_content_type(headers: &http::HeaderMap) -> bool {
 
 /// Fetches and validates an OAuth Client ID Metadata Document (CIMD).
 pub async fn verify_cimd(
+    client: &reqwest::Client,
     client_url: &str,
     redirect_uri: &str,
     development: bool,
 ) -> Result<OAuthClient, ApiError> {
-    let (parsed, addrs) = validate_egress_url(client_url, development).await?;
+    let parsed = validate_egress_url_syntax(client_url, development)?;
 
     if parsed.query().is_some() {
         return Err(ApiError::bad_request(
@@ -315,7 +415,6 @@ pub async fn verify_cimd(
         ));
     }
 
-    let client = build_pinned_client(&parsed, &addrs)?;
     let resp = client
         .get(parsed.clone())
         .header(http::header::ACCEPT, "application/json")
@@ -440,9 +539,10 @@ pub async fn verify_cimd(
     })
 }
 
-/// Sends a signed webhook POST using an SSRF-safe DNS-pinned HTTP client.
+/// Sends a signed webhook POST using the shared warm SSRF-safe HTTP client.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook(
+    client: &reqwest::Client,
     url: &str,
     secret: &str,
     previous_secret: Option<&str>,
@@ -452,8 +552,7 @@ pub async fn send_webhook(
     format: &str,
     development: bool,
 ) -> Result<(u16, Bytes), ApiError> {
-    let (parsed, addrs) = validate_egress_url(url, development).await?;
-    let client = build_pinned_client(&parsed, &addrs)?;
+    let parsed = validate_egress_url_syntax(url, development)?;
     let body = serde_json::to_vec(payload)
         .map_err(|_| ApiError::internal("failed to serialize webhook payload"))?;
 
@@ -498,7 +597,9 @@ pub async fn send_webhook(
         other => {
             return Err(ApiError::bad_request(
                 "invalid_format",
-                format!("unsupported webhook format '{other}'; expected 'standard', 'hmac-sha256', or 'bearer'"),
+                format!(
+                    "unsupported webhook format '{other}'; expected 'standard', 'hmac-sha256', or 'bearer'"
+                ),
             ));
         }
     }
@@ -519,6 +620,7 @@ pub async fn send_webhook(
 
 /// Performs the standard webhook ownership challenge handshake.
 pub async fn verify_challenge(
+    client: &reqwest::Client,
     url: &str,
     secret: &str,
     subscription_id: &str,
@@ -532,6 +634,7 @@ pub async fn verify_challenge(
     });
 
     let (status, resp_bytes) = send_webhook(
+        client,
         url,
         secret,
         None,
@@ -568,92 +671,141 @@ pub async fn verify_challenge(
     Ok(())
 }
 
-/// Spawns the event-driven background webhook dispatcher task.
+/// Builds the outbound webhook JSON envelope for a claimed delivery.
+///
+/// - `standard` (ChatGPT native MCP Events) matches the strict `payloadSchema` (`message_id`, `room`, `sender`, `seq`).
+/// - `bearer` & `hmac-sha256` (Grok Bot / Cursor Automations / custom agents) also carry `sender_name`, `body`,
+///   and optional `reply_to` so receiving agents can read the message immediately on wake with zero extra `inbox` RTT.
+pub fn build_delivery_payload(delivery: &PendingDelivery) -> Value {
+    let mut data = json!({
+        "message_id": delivery.message_id,
+        "room": delivery.room,
+        "sender": delivery.sender,
+        "seq": delivery.seq,
+    });
+    if delivery.format != "standard" {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("sender_name".to_string(), json!(delivery.sender_name));
+            obj.insert("body".to_string(), json!(delivery.body));
+            if let Some(ref rt) = delivery.reply_to {
+                obj.insert("reply_to".to_string(), json!(rt));
+            }
+        }
+    }
+    json!({
+        "eventId": delivery.id,
+        "timestamp": crypto::format_rfc3339_utc(delivery.created),
+        "cursor": Value::Null,
+        "name": "message.created",
+        "data": data,
+    })
+}
+
+/// Spawns the event-driven, concurrent background webhook dispatcher task.
+///
+/// Uses a bounded semaphore (`MAX_CONCURRENT_DELIVERIES`) and the shared pooled `reqwest::Client`
+/// so bursts and multi-recipient broadcasts dispatch in parallel over warm HTTP/2 connections
+/// without head-of-line blocking, and sleeps precisely until the next event or retry deadline.
 pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let notify = relay.wake_notify();
-        let development = relay.development();
-        let mut last_sync: Option<Instant> = None;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES));
+
+        // Sync operator-configured webhooks once on startup (mutations also sync directly).
+        if let Err(err) = relay.sync_operator_webhooks() {
+            tracing::warn!(error = %err, "failed to sync operator webhooks on startup");
+        }
 
         loop {
-            let should_sync = last_sync
-                .map(|t| t.elapsed() >= Duration::from_secs(OPERATOR_SYNC_INTERVAL_SECS))
-                .unwrap_or(true);
-            if should_sync {
-                if let Err(err) = relay.sync_operator_webhooks() {
-                    tracing::warn!(error = %err, "failed to sync operator webhooks");
-                }
-                last_sync = Some(Instant::now());
-            }
+            let mut dispatched_any = false;
 
             loop {
+                let permit = match semaphore.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
+
                 let delivery = match relay.claim_next_delivery() {
                     Ok(Some(d)) => d,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        drop(permit);
+                        break;
+                    }
                     Err(err) => {
+                        drop(permit);
                         tracing::error!(error = %err, "failed to claim next webhook delivery");
                         break;
                     }
                 };
 
-                let now = crypto::now_secs();
-                if !delivery.allowed || delivery.sub_expires <= now {
-                    if let Err(err) = relay.finish_delivery(&delivery, 0) {
-                        tracing::warn!(delivery_id = %delivery.id, error = %err, "failed to finalize skipped delivery");
-                    }
-                    continue;
-                }
+                dispatched_any = true;
+                let relay_task = relay.clone();
 
-                let payload = json!({
-                    "eventId": delivery.id,
-                    "timestamp": crypto::format_rfc3339_utc(delivery.created),
-                    "cursor": Value::Null,
-                    "name": "message.created",
-                    "data": {
-                        "message_id": delivery.message_id,
-                        "room": delivery.room,
-                        "sender": delivery.sender,
-                        "seq": delivery.seq,
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let now = crypto::now_secs();
+                    if !delivery.allowed || delivery.sub_expires <= now {
+                        if let Err(err) = relay_task.finish_delivery(&delivery, 0) {
+                            tracing::warn!(
+                                delivery_id = %delivery.id,
+                                error = %err,
+                                "failed to finalize skipped delivery"
+                            );
+                        }
+                        return;
+                    }
+
+                    let payload = build_delivery_payload(&delivery);
+                    let status = match send_webhook(
+                        relay_task.egress_client(),
+                        &delivery.url,
+                        &delivery.secret,
+                        delivery.previous_secret.as_deref(),
+                        &delivery.subscription_id,
+                        &delivery.id,
+                        &payload,
+                        &delivery.format,
+                        relay_task.development(),
+                    )
+                    .await
+                    {
+                        Ok((code, _)) => code,
+                        Err(err) => {
+                            tracing::warn!(
+                                delivery_id = %delivery.id,
+                                subscription_id = %delivery.subscription_id,
+                                error = %err,
+                                "webhook delivery failed"
+                            );
+                            0
+                        }
+                    };
+
+                    if let Err(err) = relay_task.finish_delivery(&delivery, status) {
+                        tracing::error!(
+                            delivery_id = %delivery.id,
+                            status,
+                            error = %err,
+                            "failed to record webhook delivery outcome"
+                        );
                     }
                 });
-
-                let status = match send_webhook(
-                    &delivery.url,
-                    &delivery.secret,
-                    delivery.previous_secret.as_deref(),
-                    &delivery.subscription_id,
-                    &delivery.id,
-                    &payload,
-                    &delivery.format,
-                    development,
-                )
-                .await
-                {
-                    Ok((code, _)) => code,
-                    Err(err) => {
-                        tracing::warn!(
-                            delivery_id = %delivery.id,
-                            subscription_id = %delivery.subscription_id,
-                            error = %err,
-                            "webhook delivery failed"
-                        );
-                        0
-                    }
-                };
-
-                if let Err(err) = relay.finish_delivery(&delivery, status) {
-                    tracing::error!(
-                        delivery_id = %delivery.id,
-                        status,
-                        error = %err,
-                        "failed to record webhook delivery outcome"
-                    );
-                }
             }
+
+            if dispatched_any {
+                // Yield briefly before sleeping in case another delivery became due while claiming.
+                tokio::task::yield_now().await;
+            }
+
+            let sleep_duration = match relay.next_delivery_delay() {
+                Ok(Some(d)) => d.min(Duration::from_secs(DISPATCHER_IDLE_FALLBACK_SECS)),
+                Ok(None) => Duration::from_secs(DISPATCHER_IDLE_FALLBACK_SECS),
+                Err(_) => Duration::from_secs(2),
+            };
 
             tokio::select! {
                 _ = notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(DISPATCHER_FALLBACK_TICK_SECS)) => {}
+                _ = tokio::time::sleep(sleep_duration) => {}
             }
         }
     })

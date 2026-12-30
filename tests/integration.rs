@@ -1280,6 +1280,7 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
         }
     }
     assert!(saw_std && saw_hmac);
+    drop(events);
 
     // Unsubscribe via ChatGPT native events/unsubscribe ({name, arguments, delivery})
     let (st, _, unsub_resp) = send_json(
@@ -1327,14 +1328,31 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
     disp2.abort();
     let bearer_events = captured.lock().await;
     assert!(
-        bearer_events.iter().any(|(h, _)| {
+        bearer_events.iter().any(|(h, raw)| {
+            let parsed: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
             h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
                 == Some("Bearer crsr_test_bearer_webhook_key_123456")
                 && h.get("x-hub-signature-256").is_some()
+                && parsed["data"]["body"] == "ping bearer"
+                && parsed["data"]["sender"] == "alice"
         }),
-        "expected Authorization: Bearer + X-Hub-Signature-256 delivery"
+        "expected Authorization: Bearer + X-Hub-Signature-256 delivery with inline message body"
     );
     drop(bearer_events);
+
+    // Verify Admin API /admin/api/webhooks/test probes the live webhook and returns HTTP 200 + latency_ms
+    let (st, _, test_resp) = send_json(
+        &app,
+        Method::POST,
+        "/admin/api/webhooks/test",
+        Some(TEST_ADMIN_TOKEN),
+        Some(json!({ "agent": "bob", "room": "wh-room" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "webhook test failed: {test_resp}");
+    assert_eq!(test_resp["ok"], true);
+    assert_eq!(test_resp["http_status"], 200);
+    assert!(test_resp["latency_ms"].is_number());
 
     // Regression: re-subscribing to the same URL reuses the EXACT existing subscription_id
     // during verify_challenge!
@@ -1593,4 +1611,128 @@ async fn chunked_request_body_and_admin_disabled_404() {
         .status();
     assert_eq!(st_page, StatusCode::NOT_FOUND);
     assert_eq!(st_api, StatusCode::NOT_FOUND);
+}
+
+// =============================================================================
+// 6. Native-Speed Ergonomics: Auto-Room, Reply Auto-Ack, Rich Wake, Burst Speed
+// =============================================================================
+
+#[tokio::test]
+async fn native_speed_ergonomics_auto_room_reply_ack_and_concurrent_burst() {
+    let dir = TempDir::new().unwrap();
+    let relay = Relay::open(test_config(&dir.path().join("fast.db"), true, None)).unwrap();
+    let app = build_router(relay.clone());
+
+    relay
+        .create_room("solo", Some("Clanker & TB3"), &["clanker".into(), "tb3".into()], &[])
+        .unwrap();
+    let clanker = relay
+        .create_direct_token("clanker", None, 3600, "c")
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tb3 = relay
+        .create_direct_token("tb3", None, 3600, "t")
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Local mock receiver tracking concurrent deliveries
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_clone = count.clone();
+    let hook_app = Router::new().route(
+        "/wake",
+        post(move |body: axum::body::Bytes| {
+            let c = count_clone.clone();
+            async move {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                assert!(v["data"]["body"].as_str().is_some(), "bearer webhook must include inline body");
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({ "ok": true }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, hook_app).await.unwrap(); });
+
+    let wake_url = format!("http://127.0.0.1:{}/wake", addr.port());
+    // Subscribe with omitted `room` + auto-inferred `bearer` format from `crsr_` key!
+    let (_, sub_res, err) = mcp_call(
+        &app,
+        &tb3,
+        "subscribe",
+        json!({ "url": wake_url, "secret": "crsr_auto_detected_key" }),
+    )
+    .await;
+    assert!(!err, "auto-room subscribe failed: {sub_res}");
+    assert_eq!(sub_res["format"], "bearer");
+
+    let disp = webhooks::spawn_dispatcher(relay.clone());
+
+    // 1) Send with OMITTED `room` and OMITTED `recipient` -> auto-resolves both + reports wake_queued=1
+    let (_, s1, err) = mcp_call(&app, &clanker, "send", json!({ "body": "hello fast world" })).await;
+    assert!(!err, "auto-room send failed: {s1}");
+    assert_eq!(s1["room"], "solo");
+    assert_eq!(s1["wake_queued"], 1);
+    let msg1_id = s1["messages"][0]["message_id"].as_str().unwrap().to_string();
+
+    // 2) Inbox with OMITTED `room`
+    let (_, inb, err) = mcp_call(&app, &tb3, "inbox", json!({})).await;
+    assert!(!err, "auto-room inbox failed: {inb}");
+    assert_eq!(inb["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(inb["messages"][0]["message_id"], msg1_id);
+
+    // 3) Reply with `reply_to` -> atomically acknowledges msg1 in 1 call!
+    let (_, r1, err) = mcp_call(
+        &app,
+        &tb3,
+        "send",
+        json!({ "body": "got it!", "reply_to": msg1_id }),
+    )
+    .await;
+    assert!(!err, "reply send failed: {r1}");
+    assert_eq!(r1["acked_reply_to"], true);
+
+    // Confirm inbox unread_remaining is now 0 without any separate `ack` call
+    let (_, inb2, err) = mcp_call(&app, &tb3, "inbox", json!({})).await;
+    assert!(!err);
+    assert_eq!(inb2["unread_remaining"], 0);
+
+    // 4) Burst 20 messages and verify all 21 total webhook deliveries land concurrently in <1s
+    let burst_start = std::time::Instant::now();
+    for i in 0..20 {
+        let (_, res, err) = mcp_call(
+            &app,
+            &clanker,
+            "send",
+            json!({ "body": format!("burst message #{i}") }),
+        )
+        .await;
+        assert!(!err, "burst send {i} failed: {res}");
+    }
+    let send_ms = burst_start.elapsed().as_millis();
+    assert!(send_ms < 2000, "20 sends took too long: {send_ms} ms");
+
+    // Wait up to 1.5s for all 21 webhooks to finish
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while count.load(std::sync::atomic::Ordering::SeqCst) < 21
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    disp.abort();
+    assert_eq!(
+        count.load(std::sync::atomic::Ordering::SeqCst),
+        21,
+        "all 21 webhook deliveries must complete rapidly"
+    );
+
+    // Verify receipt records HTTP last_status = 200
+    let (_, rcpt, err) = mcp_call(&app, &clanker, "receipt", json!({ "message_id": msg1_id })).await;
+    assert!(!err);
+    assert_eq!(rcpt["notifications"][0]["state"], "accepted");
+    assert_eq!(rcpt["notifications"][0]["last_status"], 200);
 }

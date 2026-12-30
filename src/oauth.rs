@@ -563,8 +563,13 @@ pub async fn authorize_get(
     let mut client = match relay.get_oauth_client(client_id)? {
         Some(c) => c,
         None if is_cimd_candidate => {
-            let fetched =
-                webhooks::verify_cimd(client_id, redirect_uri, relay.development()).await?;
+            let fetched = webhooks::verify_cimd(
+                relay.egress_client(),
+                client_id,
+                redirect_uri,
+                relay.development(),
+            )
+            .await?;
             relay.save_oauth_client(&fetched)?;
             fetched
         }
@@ -579,8 +584,13 @@ pub async fn authorize_get(
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         if client.kind == "cimd" && is_cimd_candidate {
             // Re-fetch CIMD metadata once to pick up rotated/added redirect URIs.
-            let refreshed =
-                webhooks::verify_cimd(client_id, redirect_uri, relay.development()).await?;
+            let refreshed = webhooks::verify_cimd(
+                relay.egress_client(),
+                client_id,
+                redirect_uri,
+                relay.development(),
+            )
+            .await?;
             relay.save_oauth_client(&refreshed)?;
             client = refreshed;
         } else {

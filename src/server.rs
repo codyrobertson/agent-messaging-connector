@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, State},
@@ -20,7 +20,7 @@ use tower_http::{
 };
 
 use crate::{
-    mcp, oauth,
+    crypto, mcp, oauth,
     relay::Relay,
     types::{ApiError, ServerConfig, DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL, MAX_REQUEST_BYTES},
     ui, webhooks, VERSION,
@@ -112,6 +112,7 @@ pub fn build_router(relay: Relay) -> Router {
         .route("/admin/api/invites", post(admin_create_invite))
         .route("/admin/api/tokens", post(admin_create_token))
         .route("/admin/api/webhooks", post(admin_set_webhook))
+        .route("/admin/api/webhooks/test", post(admin_test_webhook))
         .route("/admin/api/revoke", post(admin_revoke))
         // Legacy convenience aliases
         .route("/admin/invite", post(admin_create_invite))
@@ -180,7 +181,7 @@ fn bootstrap_legacy_env(relay: &Relay) -> Result<(), ApiError> {
                 "clanker-theobert",
                 url,
                 secret,
-                "hmac-sha256",
+                "auto",
             )?;
             tracing::info!("configured legacy GROK_WAKE webhook for theobert-matthews-iii");
         }
@@ -441,7 +442,7 @@ struct SetWebhookBody {
 }
 
 fn default_webhook_format() -> String {
-    "standard".to_string()
+    "auto".to_string()
 }
 
 async fn admin_set_webhook(
@@ -450,8 +451,67 @@ async fn admin_set_webhook(
     Json(body): Json<SetWebhookBody>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&relay, &headers)?;
+    webhooks::validate_egress_url(&body.url, relay.development()).await?;
     let res = relay.set_agent_webhook(&body.agent, &body.room, &body.url, &body.secret, &body.format)?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct TestWebhookBody {
+    agent: String,
+    room: String,
+}
+
+async fn admin_test_webhook(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    Json(body): Json<TestWebhookBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&relay, &headers)?;
+    let (sub_id, url, secret, format) = relay.lookup_active_webhook(&body.agent, &body.room)?;
+    let event_id = format!("test_{}", crypto::fresh_token());
+    let payload = json!({
+        "eventId": event_id,
+        "timestamp": crypto::format_rfc3339_utc(crypto::now_secs()),
+        "cursor": Value::Null,
+        "name": "webhook.test",
+        "data": {
+            "room": body.room,
+            "agent": body.agent,
+            "message": "ClankerNet webhook connectivity test"
+        }
+    });
+    let started = Instant::now();
+    let res = webhooks::send_webhook(
+        relay.egress_client(),
+        &url,
+        &secret,
+        None,
+        &sub_id,
+        &event_id,
+        &payload,
+        &format,
+        relay.development(),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok((status, _)) => Ok(Json(json!({
+            "ok": (200..300).contains(&status),
+            "http_status": status,
+            "format": format,
+            "url": url,
+            "latency_ms": latency_ms,
+        }))),
+        Err(err) => Ok(Json(json!({
+            "ok": false,
+            "http_status": 0,
+            "error": err.description,
+            "format": format,
+            "url": url,
+            "latency_ms": latency_ms,
+        }))),
+    }
 }
 
 #[derive(Deserialize)]

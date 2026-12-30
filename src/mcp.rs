@@ -130,19 +130,19 @@ fn tools_schema() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message to a room. Auto-selects the peer in 2-agent rooms.",
+            "description": "Send a message to a room. Auto-selects the room (when in 1 room) and peer (in 2-agent rooms). Passing reply_to also acknowledges that inbound message automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "room": { "type": "string", "description": "Target room ID." },
+                    "room": { "type": "string", "description": "Target room ID (optional if you belong to only one room)." },
                     "body": { "type": "string", "description": "Message text (max 64 KiB)." },
                     "recipient": { "type": "string", "description": "Optional recipient agent ID (auto-selected in 2-agent rooms)." },
                     "broadcast": { "type": "boolean", "description": "If true, deliver to all other room members (requires broadcast permission)." },
                     "idempotency_key": { "type": "string", "description": "Optional idempotency key to deduplicate retries." },
-                    "reply_to": { "type": "string", "description": "Optional message_id being replied to." },
+                    "reply_to": { "type": "string", "description": "Optional inbound message_id being replied to (automatically acknowledged on send)." },
                     "metadata": { "type": "object", "description": "Optional structured JSON metadata attached to the message." }
                 },
-                "required": ["room", "body"],
+                "required": ["body"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": true },
@@ -150,18 +150,18 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inbox",
-            "description": "Read messages from a room.",
+            "description": "Read messages from a room. Pass mark_read=true to read and acknowledge in one call. Room is optional if you belong to only one room.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "room": { "type": "string", "description": "Room ID to read." },
+                    "room": { "type": "string", "description": "Room ID to read (optional if you belong to only one room)." },
                     "unread_only": { "type": "boolean", "default": true, "description": "Return only unacknowledged messages (default true)." },
                     "after": { "type": "integer", "default": 0, "description": "Return messages with seq greater than this cursor." },
                     "limit": { "type": "integer", "default": 50, "description": "Maximum number of messages to return (1-200)." },
-                    "mark_read": { "type": "boolean", "default": false, "description": "Acknowledge returned inbound messages immediately." },
+                    "mark_read": { "type": "boolean", "default": false, "description": "Acknowledge returned inbound messages in the same call." },
                     "include_sent": { "type": "boolean", "default": false, "description": "Include messages sent by this agent." }
                 },
-                "required": ["room"],
+                "required": [],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
@@ -207,18 +207,18 @@ fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "room": { "type": "string", "description": "Room ID to watch." },
+                    "room": { "type": "string", "description": "Room ID to watch (optional if you belong to only one room)." },
                     "url": { "type": "string", "description": "HTTPS webhook endpoint URL." },
-                    "secret": { "type": "string", "description": "Signing secret (whsec_... base64 for 'standard', shared secret for 'hmac-sha256', or bearer token for 'bearer')." },
+                    "secret": { "type": "string", "description": "Signing secret (whsec_... for 'standard', shared secret for 'hmac-sha256', or bearer token for 'bearer')." },
                     "ttl": { "type": "integer", "default": 86400, "description": "Subscription lifetime in seconds." },
                     "format": {
                         "type": "string",
-                        "enum": ["standard", "hmac-sha256", "bearer"],
-                        "default": "standard",
-                        "description": "Webhook authentication/signature format."
+                        "enum": ["auto", "standard", "hmac-sha256", "bearer"],
+                        "default": "auto",
+                        "description": "Webhook auth format (defaults to auto-detection from URL/secret)."
                     }
                 },
-                "required": ["room", "url", "secret"],
+                "required": ["url", "secret"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "openWorldHint": true },
@@ -248,7 +248,7 @@ async fn perform_subscribe(
     args: &Value,
 ) -> Result<Value, ApiError> {
     require_scope(grant, "events:subscribe")?;
-    let room = req_str(args, "room")?;
+    let room = relay.resolve_room(grant, opt_str(args, "room"))?;
     let url = req_str(args, "url")?;
     let secret = req_str(args, "secret")?;
     let ttl = args
@@ -261,13 +261,17 @@ async fn perform_subscribe(
             "ttl must be a positive integer number of seconds",
         ));
     }
-    let format = opt_str(args, "format").unwrap_or("standard");
-    if format != "standard" && format != "hmac-sha256" && format != "bearer" {
+    let raw_format = opt_str(args, "format").unwrap_or("auto");
+    let format = if raw_format.eq_ignore_ascii_case("auto") {
+        webhooks::infer_webhook_format(url, secret)
+    } else if matches!(raw_format, "standard" | "hmac-sha256" | "bearer") {
+        raw_format
+    } else {
         return Err(ApiError::bad_request(
             "invalid_params",
-            format!("unsupported webhook format '{format}'; expected 'standard', 'hmac-sha256', or 'bearer'"),
+            format!("unsupported webhook format '{raw_format}'; expected 'auto', 'standard', 'hmac-sha256', or 'bearer'"),
         ));
-    }
+    };
 
     // Validate egress URL upfront before storing or sending verification probes.
     webhooks::validate_egress_url(url, relay.development()).await?;
@@ -277,12 +281,19 @@ async fn perform_subscribe(
     }
 
     let (sub_id, needs_check) =
-        relay.subscription_needs_check(&grant.grant_id, room, url, secret)?;
+        relay.subscription_needs_check(&grant.grant_id, &room, url, secret)?;
     if needs_check && format == "standard" {
-        webhooks::verify_challenge(url, secret, &sub_id, relay.development()).await?;
+        webhooks::verify_challenge(
+            relay.egress_client(),
+            url,
+            secret,
+            &sub_id,
+            relay.development(),
+        )
+        .await?;
     }
 
-    let result = relay.upsert_subscription(grant, room, url, secret, ttl, format, true)?;
+    let result = relay.upsert_subscription(grant, &room, url, secret, ttl, format, true)?;
     serde_json::to_value(result)
         .map_err(|_| ApiError::internal("failed to serialize subscription result"))
 }
@@ -330,7 +341,7 @@ async fn dispatch_tool(
         }
         "send" => {
             require_scope(grant, "messages:send")?;
-            let room = req_str(args, "room")?;
+            let room = relay.resolve_room(grant, opt_str(args, "room"))?;
             let body = args
                 .get("body")
                 .and_then(Value::as_str)
@@ -351,7 +362,7 @@ async fn dispatch_tool(
 
             let res = relay.send(
                 grant,
-                room,
+                &room,
                 body,
                 recipient,
                 broadcast,
@@ -364,7 +375,7 @@ async fn dispatch_tool(
         }
         "inbox" => {
             require_scope(grant, "messages:read")?;
-            let room = req_str(args, "room")?;
+            let room = relay.resolve_room(grant, opt_str(args, "room"))?;
             let unread_only = args
                 .get("unread_only")
                 .and_then(Value::as_bool)
@@ -380,7 +391,7 @@ async fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let res = relay.inbox(grant, room, unread_only, after, limit, mark_read, include_sent)?;
+            let res = relay.inbox(grant, &room, unread_only, after, limit, mark_read, include_sent)?;
             serde_json::to_value(res)
                 .map_err(|_| ApiError::internal("failed to serialize inbox result"))
         }
@@ -409,16 +420,20 @@ async fn dispatch_tool(
                 }
                 None => None,
             };
-            let room = opt_str(args, "room");
             let through_seq = args.get("through_seq").and_then(Value::as_i64);
+            let resolved_room = if through_seq.is_some() {
+                Some(relay.resolve_room(grant, opt_str(args, "room"))?)
+            } else {
+                opt_str(args, "room").map(ToOwned::to_owned)
+            };
 
             if message_id.is_none()
                 && message_ids.is_none()
-                && (room.is_none() || through_seq.is_none())
+                && (resolved_room.is_none() || through_seq.is_none())
             {
                 return Err(ApiError::bad_request(
                     "invalid_params",
-                    "provide 'message_id', 'message_ids', or both 'room' and 'through_seq'",
+                    "provide 'message_id', 'message_ids', or 'through_seq' (with optional 'room')",
                 ));
             }
 
@@ -426,7 +441,7 @@ async fn dispatch_tool(
                 grant,
                 message_id,
                 message_ids.as_deref(),
-                room,
+                resolved_room.as_deref(),
                 through_seq,
             )?;
             serde_json::to_value(res)
@@ -550,7 +565,7 @@ pub async fn handle_post(
                         "name": "clankernet",
                         "version": VERSION
                     },
-                    "instructions": "ClankerNet MCP messaging relay. Call `rooms` to list your rooms and unread counts, `send` to post messages, `inbox` to read, `ack` to acknowledge, `receipt` to check delivery status, and `subscribe`/`unsubscribe` to manage webhooks."
+                    "instructions": "ClankerNet MCP messaging relay. Fast patterns: `inbox(mark_read=true)` reads & acks in 1 call; `send(body, reply_to=...)` sends & auto-acks the replied message in 1 call (`wake_queued` shows how many peer webhooks fired). `room` is auto-selected in 1-room setups and `recipient` in 2-agent rooms. Use `rooms` for room/unread overview and `receipt` for delivery & HTTP status."
                 }),
             )
         }
@@ -574,7 +589,7 @@ pub async fn handle_post(
             }
             match dispatch_tool(&relay, &grant, tool_name, &arguments).await {
                 Ok(val) => {
-                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                     rpc_ok(
                         id,
                         json!({

@@ -191,6 +191,10 @@ pub struct SentMessageRef {
 pub struct SendResult {
     pub room: String,
     pub messages: Vec<SentMessageRef>,
+    #[serde(default)]
+    pub wake_queued: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acked_reply_to: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +217,8 @@ pub struct DeliveryStatus {
     pub state: String,
     pub attempts: i64,
     pub accepted: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +244,10 @@ pub struct PendingDelivery {
     pub message_id: String,
     pub room: String,
     pub sender: String,
+    pub sender_name: String,
     pub recipient: String,
+    pub body: String,
+    pub reply_to: Option<String>,
     pub seq: i64,
     pub created: f64,
     pub attempts: i64,

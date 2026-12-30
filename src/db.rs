@@ -1,5 +1,7 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rand::RngCore;
@@ -123,7 +125,8 @@ CREATE TABLE IF NOT EXISTS deliveries(
     lease TEXT,
     leased_until REAL DEFAULT 0,
     state TEXT DEFAULT 'queued',
-    accepted REAL
+    accepted REAL,
+    last_status INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS callback_checks(
@@ -157,12 +160,124 @@ END;
 const INDEX_SQL: &str = r#"
 CREATE INDEX IF NOT EXISTS inbox ON messages(recipient, seq);
 CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room, seq);
+CREATE INDEX IF NOT EXISTS messages_sender_created ON messages(sender, created);
+CREATE INDEX IF NOT EXISTS messages_unread ON messages(room, recipient, seq) WHERE ack IS NULL;
 CREATE INDEX IF NOT EXISTS pending ON deliveries(state, due);
+CREATE INDEX IF NOT EXISTS deliveries_message ON deliveries(message);
 CREATE INDEX IF NOT EXISTS delivery_subscription ON deliveries(subscription, state);
 CREATE INDEX IF NOT EXISTS subscription_grant ON subscriptions(grant_id, room);
+CREATE INDEX IF NOT EXISTS subscriptions_active ON subscriptions(agent, room, expires);
 CREATE INDEX IF NOT EXISTS grants_agent ON grants(agent, revoked);
 CREATE INDEX IF NOT EXISTS tokens_grant ON tokens(grant_id, kind);
 "#;
+
+const MAX_READ_CONNS: usize = 4;
+
+fn configure_conn(conn: &Connection, read_only: bool) -> Result<(), ApiError> {
+    conn.busy_timeout(Duration::from_secs(10))?;
+    if read_only {
+        conn.execute_batch(
+            "PRAGMA query_only=ON;\n\
+             PRAGMA temp_store=MEMORY;\n\
+             PRAGMA cache_size=-16000;\n\
+             PRAGMA mmap_size=67108864;",
+        )?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;\n\
+             PRAGMA foreign_keys=ON;\n\
+             PRAGMA synchronous=NORMAL;\n\
+             PRAGMA temp_store=MEMORY;\n\
+             PRAGMA cache_size=-16000;\n\
+             PRAGMA mmap_size=67108864;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Persistent zero-dependency SQLite WAL connection pool:
+/// 1 dedicated writer connection + up to `MAX_READ_CONNS` concurrent read-only WAL connections.
+/// Eliminates per-request `Connection::open`, schema re-parsing, and repeated PRAGMAs while
+/// preserving full prepared statement caching (`prepare_cached`).
+pub struct DbPool {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+pub struct ReadGuard<'a> {
+    pool: &'a DbPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("reader connection present")
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut readers) = self.pool.readers.lock() {
+                if readers.len() < MAX_READ_CONNS {
+                    readers.push(conn);
+                }
+            }
+        }
+    }
+}
+
+impl DbPool {
+    pub fn open(path: &Path) -> Result<Self, ApiError> {
+        let writer = open_conn(path)?;
+        let mut readers = Vec::with_capacity(2);
+        if let Ok(r) = open_read_conn(path) {
+            readers.push(r);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Mutex::new(writer),
+            readers: Mutex::new(readers),
+        })
+    }
+
+    pub fn read(&self) -> Result<ReadGuard<'_>, ApiError> {
+        let conn = {
+            let mut guard = self
+                .readers
+                .lock()
+                .map_err(|_| ApiError::internal("reader pool mutex poisoned"))?;
+            guard.pop()
+        };
+        let conn = match conn {
+            Some(c) => c,
+            None => open_read_conn(&self.path)?,
+        };
+        Ok(ReadGuard {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+
+    pub fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| ApiError::internal("writer connection mutex poisoned"))?;
+        f(&mut guard)
+    }
+}
+
+fn open_read_conn(path: &Path) -> Result<Connection, ApiError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    configure_conn(&conn, true)?;
+    Ok(conn)
+}
 
 pub fn open_conn(path: &Path) -> Result<Connection, ApiError> {
     if let Some(parent) = path.parent() {
@@ -175,13 +290,11 @@ pub fn open_conn(path: &Path) -> Result<Connection, ApiError> {
     }
 
     let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_secs(10))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;\n\
-         PRAGMA foreign_keys=ON;\n\
-         PRAGMA synchronous=NORMAL;",
-    )?;
+    configure_conn(&conn, false)?;
+    Ok(conn)
+}
 
+fn tighten_db_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -194,12 +307,11 @@ pub fn open_conn(path: &Path) -> Result<Connection, ApiError> {
             }
         }
     }
-
-    Ok(conn)
 }
 
 pub fn init_and_migrate(path: &Path, signing_secret: Option<&str>) -> Result<Vec<u8>, ApiError> {
     let conn = open_conn(path)?;
+    tighten_db_permissions(path);
     conn.execute_batch(SCHEMA_SQL)?;
 
     // Safe column upgrades for pre-v2 databases.
@@ -215,6 +327,7 @@ pub fn init_and_migrate(path: &Path, signing_secret: Option<&str>) -> Result<Vec
         "format",
         "TEXT NOT NULL DEFAULT 'standard'",
     )?;
+    ensure_column(&conn, "deliveries", "last_status", "INTEGER")?;
 
     conn.execute_batch(INDEX_SQL)?;
 

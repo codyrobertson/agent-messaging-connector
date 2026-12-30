@@ -298,7 +298,18 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, ApiError> {
-    match name {
+    let legacy_inbox = name == "agent_inbox";
+    let canonical = match name {
+        "agent_rooms" => "rooms",
+        "agent_send" => "send",
+        "agent_inbox" => "inbox",
+        "agent_acknowledge" => "ack",
+        "agent_receipt" => "receipt",
+        "agent_subscribe" => "subscribe",
+        "agent_unsubscribe" => "unsubscribe",
+        other => other,
+    };
+    match canonical {
         "rooms" => {
             require_scope(grant, "messages:read")?;
             relay.rooms(grant)
@@ -343,7 +354,7 @@ async fn dispatch_tool(
             let unread_only = args
                 .get("unread_only")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(!legacy_inbox);
             let after = args.get("after").and_then(Value::as_i64).unwrap_or(0);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(50);
             let mark_read = args

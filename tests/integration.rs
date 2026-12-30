@@ -1013,6 +1013,58 @@ async fn mcp_protocol_versions_tools_scopes_and_messaging_semantics() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ev_list["result"]["events"][0]["type"], "message.created");
+
+    // Legacy v1 tool aliases remain callable seamlessly for cached connectors
+    let (_, legacy_rooms, err) = mcp_call(&app, &alice, "agent_rooms", json!({})).await;
+    assert!(!err);
+    assert_eq!(legacy_rooms["agent"], "alice");
+
+    let (_, legacy_sent, err) = mcp_call(
+        &app,
+        &alice,
+        "agent_send",
+        json!({"room": "pair", "recipient": "bob", "body": "legacy alias hi", "idempotency_key": "legacy-k1"}),
+    )
+    .await;
+    assert!(!err);
+    let legacy_mid = legacy_sent["messages"][0]["message_id"].as_str().unwrap().to_string();
+
+    let (_, legacy_inbox, err) = mcp_call(&app, &bob, "agent_inbox", json!({"room": "pair"})).await;
+    assert!(!err);
+    assert!(legacy_inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["message_id"] == legacy_mid));
+
+    let (_, legacy_ack, err) = mcp_call(
+        &app,
+        &bob,
+        "agent_acknowledge",
+        json!({"message_id": legacy_mid}),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(legacy_ack["acknowledged"], 1);
+
+    // Calling agent_inbox again still returns acknowledged messages by default (v1 semantics)
+    let (_, legacy_inbox_after, err) = mcp_call(&app, &bob, "agent_inbox", json!({"room": "pair"})).await;
+    assert!(!err);
+    assert!(legacy_inbox_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["message_id"] == legacy_mid));
+
+    let (_, legacy_rcpt, err) = mcp_call(
+        &app,
+        &alice,
+        "agent_receipt",
+        json!({"message_id": legacy_mid}),
+    )
+    .await;
+    assert!(!err);
+    assert!(legacy_rcpt["acknowledged_at"].is_number());
 }
 
 // =============================================================================

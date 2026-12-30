@@ -485,10 +485,20 @@ pub async fn send_webhook(
             let sig = crypto::hmac_sha256_signature(secret, &body)?;
             req = req.header("X-Hub-Signature-256", sig);
         }
+        "bearer" => {
+            let raw_token = secret
+                .strip_prefix("Bearer ")
+                .or_else(|| secret.strip_prefix("bearer "))
+                .unwrap_or(secret);
+            let sig = crypto::hmac_sha256_signature(raw_token, &body)?;
+            req = req
+                .header(http::header::AUTHORIZATION, format!("Bearer {raw_token}"))
+                .header("X-Hub-Signature-256", sig);
+        }
         other => {
             return Err(ApiError::bad_request(
                 "invalid_format",
-                format!("unsupported webhook format '{other}'; expected 'standard' or 'hmac-sha256'"),
+                format!("unsupported webhook format '{other}'; expected 'standard', 'hmac-sha256', or 'bearer'"),
             ));
         }
     }

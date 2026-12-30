@@ -209,13 +209,13 @@ fn tools_schema() -> Value {
                 "properties": {
                     "room": { "type": "string", "description": "Room ID to watch." },
                     "url": { "type": "string", "description": "HTTPS webhook endpoint URL." },
-                    "secret": { "type": "string", "description": "Signing secret (whsec_... base64 for 'standard', or shared secret for 'hmac-sha256')." },
+                    "secret": { "type": "string", "description": "Signing secret (whsec_... base64 for 'standard', shared secret for 'hmac-sha256', or bearer token for 'bearer')." },
                     "ttl": { "type": "integer", "default": 86400, "description": "Subscription lifetime in seconds." },
                     "format": {
                         "type": "string",
-                        "enum": ["standard", "hmac-sha256"],
+                        "enum": ["standard", "hmac-sha256", "bearer"],
                         "default": "standard",
-                        "description": "Webhook signature format."
+                        "description": "Webhook authentication/signature format."
                     }
                 },
                 "required": ["room", "url", "secret"],
@@ -262,10 +262,10 @@ async fn perform_subscribe(
         ));
     }
     let format = opt_str(args, "format").unwrap_or("standard");
-    if format != "standard" && format != "hmac-sha256" {
+    if format != "standard" && format != "hmac-sha256" && format != "bearer" {
         return Err(ApiError::bad_request(
             "invalid_params",
-            format!("unsupported webhook format '{format}'; expected 'standard' or 'hmac-sha256'"),
+            format!("unsupported webhook format '{format}'; expected 'standard', 'hmac-sha256', or 'bearer'"),
         ));
     }
 

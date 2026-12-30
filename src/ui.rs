@@ -576,6 +576,7 @@ pub fn render_admin_page(public_url: &str) -> String {
               <select id="wh-format">
                 <option value="standard">standard (Standard Webhooks whsec_...)</option>
                 <option value="hmac-sha256">hmac-sha256 (X-Hub-Signature-256)</option>
+                <option value="bearer">bearer (Authorization: Bearer + HMAC)</option>
               </select>
             </div>
           </div>

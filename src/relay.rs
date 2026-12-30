@@ -2275,10 +2275,10 @@ fn ensure_member(conn: &Connection, room: &str, agent: &str) -> Result<(), ApiEr
 
 fn validate_webhook_format(format: &str) -> Result<(), ApiError> {
     match format {
-        "standard" | "hmac-sha256" => Ok(()),
+        "standard" | "hmac-sha256" | "bearer" => Ok(()),
         _ => Err(ApiError::bad_request(
             "invalid_format",
-            "webhook format must be 'standard' or 'hmac-sha256'",
+            "webhook format must be 'standard', 'hmac-sha256', or 'bearer'",
         )),
     }
 }

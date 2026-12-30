@@ -1302,6 +1302,40 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(unsub_resp["result"]["unsubscribed"], true);
 
+    // Also verify `bearer` webhook format (Authorization: Bearer + X-Hub-Signature-256)
+    let bearer_url = format!("http://127.0.0.1:{}/hmac", addr.port());
+    let bearer_secret = "crsr_test_bearer_webhook_key_123456";
+    let (_, bearer_sub, err) = mcp_call(
+        &app,
+        &bob,
+        "subscribe",
+        json!({
+            "room": "wh-room",
+            "url": bearer_url,
+            "secret": bearer_secret,
+            "format": "bearer"
+        }),
+    )
+    .await;
+    assert!(!err, "bearer subscribe failed: {bearer_sub}");
+    captured.lock().await.clear();
+    let disp2 = webhooks::spawn_dispatcher(relay.clone());
+    let (_, _, err) =
+        mcp_call(&app, &alice, "send", json!({"room": "wh-room", "body": "ping bearer"})).await;
+    assert!(!err);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    disp2.abort();
+    let bearer_events = captured.lock().await;
+    assert!(
+        bearer_events.iter().any(|(h, _)| {
+            h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+                == Some("Bearer crsr_test_bearer_webhook_key_123456")
+                && h.get("x-hub-signature-256").is_some()
+        }),
+        "expected Authorization: Bearer + X-Hub-Signature-256 delivery"
+    );
+    drop(bearer_events);
+
     // Regression: re-subscribing to the same URL reuses the EXACT existing subscription_id
     // during verify_challenge!
     *last_verify_sub_id.lock().await = None;

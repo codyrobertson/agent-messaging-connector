@@ -80,6 +80,18 @@ class GrokTests(unittest.TestCase):
         self.assertEqual(self.relay.rooms(token)['agent'],grok.GUEST)
         with self.assertRaisesRegex(Denied,'oauth_s256_pkce_required'):
             self.relay.start({**p,'code_challenge_method':'plain'})
+    def test_static_and_metadata_clients(self):
+        guest=self.auth(grok.GUEST,grok.GROK_STATIC_CLIENT,grok.GROK_CURSOR_REDIRECT,'guest-code')
+        self.assertEqual(self.relay.rooms(guest)['agent'],grok.GUEST)
+        self.assertEqual(self.relay.register_client({'redirect_uris':[grok.GROK_CURSOR_REDIRECT]})['redirect_uris'],
+                         [grok.GROK_CURSOR_REDIRECT])
+        metadata='https://grok.example.test/oauth/client.json'
+        self.start(metadata,CALLBACK)
+        self.assertIn(metadata,self.relay.config['clients'])
+        with patch('agent_connector.cimd.verify',side_effect=Denied()):
+            with self.assertRaisesRegex(Denied,'oauth_grok_metadata_not_verified'):
+                self.relay.start({'client_id':metadata,'redirect_uri':CALLBACK,'response_type':'code',
+                    'code_challenge_method':'S256','code_challenge':challenge('v'*64),'state':'test'})
     def test_reject_bad_redirects(self):
         for url in ['https://grok.example.test.evil.example.test/callback','https://grok.example.test@evil.example.test/callback','http://grok.example.test/callback',
                     'https://grok.example.test:444/callback','https://127.0.0.1/callback','https://grok.example.test/','https://grok.example.test/callback#bad']:

@@ -23,6 +23,9 @@ GUEST = 'theobert-matthews-iii'
 CHATGPT_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect'
 MAX_CLIENTS = 64
 GROK_DOMAINS = ('x.ai', 'grok.com')
+# Exact web/Agents callback documented by Grok Build.
+GROK_STATIC_CLIENT = 'grok-theobert-public'
+GROK_CURSOR_REDIRECT = 'https://www.cursor.com/agents/mcp/oauth/callback'
 
 def grok_https(url):
     require(isinstance(url,str) and 1 <= len(url) <= 2048 and url.isascii()
@@ -36,13 +39,18 @@ def grok_https(url):
             and any(p.hostname == d or p.hostname.endswith('.'+d) for d in GROK_DOMAINS))
     return p
 
+def oauth_redirect(url):
+    if url == GROK_CURSOR_REDIRECT:
+        return urlsplit(url)
+    return grok_https(url)
+
 def configure(base, webhook_url=None):
     callbacks = []
     if webhook_url:
         u = grok_https(webhook_url)
         callbacks = [u.scheme+'://'+u.netloc]
     return dict(public_url=base, development=False, cimd=False,
-                clients={CHATGPT_CLIENT: [CHATGPT_REDIRECT]},
+                clients={CHATGPT_CLIENT: [CHATGPT_REDIRECT], GROK_STATIC_CLIENT:[GROK_CURSOR_REDIRECT]},
                 rooms={ROOM:dict(tenant=ROOM, members=[HOST,GUEST], broadcast_senders=[])},
                 agents={HOST:dict(tenant=ROOM, scopes=sorted(SCOPES), callback_origins=[CHATGPT_RECEIVER]),
                         GUEST:dict(tenant=ROOM, scopes=sorted(SCOPES), callback_origins=callbacks)})
@@ -56,7 +64,7 @@ class GrokRelay(Relay):
             d.execute('CREATE TABLE IF NOT EXISTS grok_clients(id TEXT PRIMARY KEY, redirect TEXT NOT NULL UNIQUE)')
             d.execute('CREATE TABLE IF NOT EXISTS grok_bootstrap(agent TEXT PRIMARY KEY, hash TEXT NOT NULL)')
             for row in d.execute('SELECT id,redirect FROM grok_clients'):
-                grok_https(row['redirect'])
+                oauth_redirect(row['redirect'])
                 self.config['clients'][row['id']]=[row['redirect']]
 
     def register_client(self,p):
@@ -69,7 +77,7 @@ class GrokRelay(Relay):
         redirects=p.get('redirect_uris')
         require(isinstance(redirects,list) and len(redirects)==1)
         redirect=redirects[0]
-        grok_https(redirect)
+        oauth_redirect(redirect)
         require(set(p.get('scope',' '.join(SCOPES)).split())<=SCOPES)
         with self.dcr_lock,self.db() as d:
             d.execute('BEGIN IMMEDIATE')
@@ -91,6 +99,30 @@ class GrokRelay(Relay):
         p={**p, 'resource':p.get('resource') or self.config['public_url']+'/mcp',
            'scope':p.get('scope') or ' '.join(sorted(SCOPES))}
         client=p.get('client_id','')
+        if client not in self.config['clients'] and isinstance(client,str) and client.startswith('https://'):
+            # Validate unknown public client metadata under an approved Grok domain
+            # before attempting an SSRF-safe outbound request. Do not trust the
+            # callback even when the metadata document lists it without allowlisting.
+            try:
+                grok_https(client)
+                cimd.validate_url(client)
+                redirect=p.get('redirect_uri')
+                oauth_redirect(redirect)
+                cimd.verify(client,[redirect])
+            except (Denied,ValueError,AttributeError,TypeError):
+                raise Denied('oauth_grok_metadata_not_verified') from None
+            # A CIMD client is not persisted or enrolled by discovery. Use the
+            # static ID if the platform does not support public metadata fetches.
+            with self.dcr_lock,self.db() as d:
+                d.execute('BEGIN IMMEDIATE')
+                count=d.execute('SELECT COUNT(*) FROM grok_clients').fetchone()[0]
+                require(count<MAX_CLIENTS,'oauth_client_capacity')
+                if d.execute('SELECT 1 FROM grok_clients WHERE id=?',(client,)).fetchone() is None:
+                    # There may be a DCR registration for the same callback.
+                    # Don't alias the callback to a different client ID.
+                    require(not d.execute('SELECT 1 FROM grok_clients WHERE redirect=?',(redirect,)).fetchone(),'oauth_redirect_registration_conflict')
+                    d.execute('INSERT INTO grok_clients VALUES(?,?)',(client,redirect))
+            self.config['clients'][client]=[redirect]
         require(client in self.config['clients'],'oauth_client_unregistered')
         require(p.get('redirect_uri') in self.config['clients'][client],'oauth_redirect_not_registered')
         require(p['resource']==self.config['public_url']+'/mcp','oauth_resource_mismatch')
@@ -103,7 +135,11 @@ class GrokRelay(Relay):
             try: cimd.verify(CHATGPT_CLIENT,[CHATGPT_REDIRECT])
             except Denied: raise Denied('oauth_chatgpt_metadata_failed') from None
         else:
-            require(client.startswith('grok-'),'oauth_client_unregistered')
+            if client.startswith('https://'):
+                try: cimd.verify(client,[p['redirect_uri']])
+                except Denied: raise Denied('oauth_grok_metadata_not_verified') from None
+            else:
+                require(client.startswith('grok-'),'oauth_client_unregistered')
         return super().start(p)
 
     def exchange(self,p):
@@ -114,11 +150,12 @@ class GrokRelay(Relay):
     def public_oauth_error(exc):
         allowed={'oauth_client_unregistered','oauth_redirect_not_registered','oauth_resource_mismatch',
                  'oauth_response_type_required','oauth_s256_pkce_required','oauth_state_required',
-                 'oauth_scope_unsupported','oauth_chatgpt_metadata_failed'}
+                 'oauth_scope_unsupported','oauth_chatgpt_metadata_failed','oauth_grok_metadata_not_verified',
+                 'oauth_client_capacity','oauth_redirect_registration_conflict'}
         return str(exc) if isinstance(exc,Denied) and str(exc) in allowed else 'oauth_invalid_request'
 
     def invitation_client(self,agent,client):
-        return (agent==HOST and client==CHATGPT_CLIENT) or (agent==GUEST and client.startswith('grok-'))
+        return (agent==HOST and client==CHATGPT_CLIENT) or (agent==GUEST and client!=CHATGPT_CLIENT and client in self.config['clients'])
 
     def bootstrap(self,agent,hashed):
         # Explicit one-use hash, no plaintext in config, DB, or logs. Repeating

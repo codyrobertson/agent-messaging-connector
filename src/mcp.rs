@@ -124,7 +124,9 @@ fn tools_schema() -> Value {
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["messages:read"] }]
         },
         {
             "name": "send",
@@ -142,7 +144,9 @@ fn tools_schema() -> Value {
                 },
                 "required": ["room", "body"],
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": true },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["messages:send"] }]
         },
         {
             "name": "inbox",
@@ -159,7 +163,9 @@ fn tools_schema() -> Value {
                 },
                 "required": ["room"],
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["messages:read"] }]
         },
         {
             "name": "ack",
@@ -177,7 +183,9 @@ fn tools_schema() -> Value {
                     "through_seq": { "type": "integer", "description": "Acknowledge all unread inbound messages in room up to and including this seq." }
                 },
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["messages:read"] }]
         },
         {
             "name": "receipt",
@@ -189,7 +197,9 @@ fn tools_schema() -> Value {
                 },
                 "required": ["message_id"],
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "securitySchemes": [{ "type": "oauth2", "scopes": [] }]
         },
         {
             "name": "subscribe",
@@ -210,7 +220,9 @@ fn tools_schema() -> Value {
                 },
                 "required": ["room", "url", "secret"],
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": true },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["events:subscribe"] }]
         },
         {
             "name": "unsubscribe",
@@ -223,7 +235,9 @@ fn tools_schema() -> Value {
                     "url": { "type": "string", "description": "Webhook URL of the subscription." }
                 },
                 "additionalProperties": false
-            }
+            },
+            "annotations": { "readOnlyHint": false, "openWorldHint": false },
+            "securitySchemes": [{ "type": "oauth2", "scopes": ["events:subscribe"] }]
         }
     ])
 }
@@ -583,29 +597,154 @@ pub async fn handle_post(
             }
         }
         "events/list" => {
-            if let Err(err) = require_any_scope(&grant, &["events:subscribe", "messages:read"]) {
-                return Ok(rpc_err(id, -32001, format!("{}: {}", err.code, err.description)));
+            if let Err(err) = require_scope(&grant, "events:subscribe") {
+                return Ok(rpc_err(id, -32602, format!("{}: {}", err.code, err.description)));
             }
+            let room_ids: Vec<String> = match relay.rooms(&grant) {
+                Ok(v) => v
+                    .get("rooms")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.get("id").and_then(Value::as_str).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(err) => {
+                    return Ok(rpc_err(id, -32602, format!("{}: {}", err.code, err.description)));
+                }
+            };
             rpc_ok(
                 id,
                 json!({
                     "events": [
                         {
-                            "type": "message.created",
-                            "description": "Fired when a new message is posted to a room for this agent."
+                            "name": "message.created",
+                            "description": "Fired when a new message is posted to a room for this agent.",
+                            "delivery": ["webhook"],
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "room": {
+                                        "type": "string",
+                                        "enum": room_ids
+                                    }
+                                },
+                                "required": ["room"],
+                                "additionalProperties": false
+                            },
+                            "payloadSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "message_id": { "type": "string" },
+                                    "room": { "type": "string" },
+                                    "sender": { "type": "string" },
+                                    "seq": { "type": "integer" }
+                                },
+                                "required": ["message_id", "room", "sender", "seq"],
+                                "additionalProperties": false
+                            }
                         }
                     ]
                 }),
             )
         }
-        "events/subscribe" => match perform_subscribe(&relay, &grant, &params).await {
-            Ok(val) => rpc_ok(id, val),
-            Err(err) => rpc_err(id, -32000, format!("{}: {}", err.code, err.description)),
-        },
-        "events/unsubscribe" => match perform_unsubscribe(&relay, &grant, &params).await {
-            Ok(val) => rpc_ok(id, val),
-            Err(err) => rpc_err(id, -32000, format!("{}: {}", err.code, err.description)),
-        },
+        "events/subscribe" => {
+            // Support both ChatGPT native MCP Events format ({name, arguments:{room}, delivery:{mode,url,secret}, ttlMs})
+            // and flat format ({room, url, secret, ttl, format}).
+            let normalized = if params.get("delivery").is_some() || params.get("arguments").is_some() {
+                let name = params.get("name").and_then(Value::as_str);
+                let delivery = params.get("delivery");
+                let mode = delivery.and_then(|d| d.get("mode")).and_then(Value::as_str);
+                let url = delivery.and_then(|d| d.get("url")).and_then(Value::as_str);
+                let secret = delivery.and_then(|d| d.get("secret")).and_then(Value::as_str);
+                let room = params
+                    .get("arguments")
+                    .and_then(|a| a.get("room"))
+                    .and_then(Value::as_str);
+                let extra_args = params
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .map(|m| m.len() != 1 || !m.contains_key("room"))
+                    .unwrap_or(true);
+                if name != Some("message.created") || mode != Some("webhook") || extra_args {
+                    return Ok(rpc_err(id, -32602, "Invalid or unauthorized subscription"));
+                }
+                let ttl_secs = match params.get("ttlMs") {
+                    None | Some(Value::Null) => DEFAULT_SUB_TTL,
+                    Some(v) => match v.as_i64() {
+                        Some(ms) if ms > 0 => ms.clamp(60_000, 86_400_000) / 1000,
+                        _ => return Ok(rpc_err(id, -32602, "Invalid ttlMs")),
+                    },
+                };
+                json!({
+                    "room": room.unwrap_or(""),
+                    "url": url.unwrap_or(""),
+                    "secret": secret.unwrap_or(""),
+                    "ttl": ttl_secs,
+                    "format": "standard"
+                })
+            } else {
+                params.clone()
+            };
+            match perform_subscribe(&relay, &grant, &normalized).await {
+                Ok(val) => {
+                    let sub_id = val.get("id").and_then(Value::as_str).unwrap_or("");
+                    let expires_at = val.get("expires_at").and_then(Value::as_f64).unwrap_or(0.0);
+                    rpc_ok(
+                        id,
+                        json!({
+                            "id": sub_id,
+                            "refreshBefore": crypto::format_rfc3339_utc(expires_at),
+                            "cursor": Value::Null,
+                            "truncated": false
+                        }),
+                    )
+                }
+                Err(err) if err.code == "callback_verification_failed" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32015,
+                            "message": "Callback verification failed",
+                            "data": { "reason": "challenge_failed" }
+                        }
+                    })),
+                )
+                    .into_response(),
+                Err(err) => rpc_err(id, -32602, format!("{}: {}", err.code, err.description)),
+            }
+        }
+        "events/unsubscribe" => {
+            // Support {id}, {subscription_id}, flat {room, url}, or ChatGPT nested {name, arguments:{room}, delivery:{mode,url}}.
+            let normalized = if let Some(sub_id) = params.get("id").and_then(Value::as_str) {
+                json!({ "subscription_id": sub_id })
+            } else if params.get("delivery").is_some() || params.get("arguments").is_some() {
+                let name = params.get("name").and_then(Value::as_str);
+                let delivery = params.get("delivery");
+                let mode = delivery.and_then(|d| d.get("mode")).and_then(Value::as_str);
+                let url = delivery.and_then(|d| d.get("url")).and_then(Value::as_str);
+                let room = params
+                    .get("arguments")
+                    .and_then(|a| a.get("room"))
+                    .and_then(Value::as_str);
+                if name != Some("message.created") || mode != Some("webhook") {
+                    return Ok(rpc_err(id, -32602, "Invalid or unauthorized unsubscribe"));
+                }
+                json!({
+                    "room": room.unwrap_or(""),
+                    "url": url.unwrap_or("")
+                })
+            } else {
+                params.clone()
+            };
+            match perform_unsubscribe(&relay, &grant, &normalized).await {
+                Ok(val) => rpc_ok(id, val),
+                Err(err) => rpc_err(id, -32602, format!("{}: {}", err.code, err.description)),
+            }
+        }
         other => rpc_err(id, -32601, format!("method not found: {other}")),
     };
 

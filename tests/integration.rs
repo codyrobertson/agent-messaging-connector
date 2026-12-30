@@ -1012,7 +1012,17 @@ async fn mcp_protocol_versions_tools_scopes_and_messaging_semantics() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ev_list["result"]["events"][0]["type"], "message.created");
+    assert_eq!(ev_list["result"]["events"][0]["name"], "message.created");
+    assert_eq!(ev_list["result"]["events"][0]["delivery"], json!(["webhook"]));
+    let enum_rooms = ev_list["result"]["events"][0]["inputSchema"]["properties"]["room"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(enum_rooms.contains(&json!("pair")));
+    assert!(enum_rooms.contains(&json!("group")));
+    assert_eq!(
+        ev_list["result"]["events"][0]["payloadSchema"]["required"],
+        json!(["message_id", "room", "sender", "seq"])
+    );
 
     // Legacy v1 tool aliases remain callable seamlessly for cached connectors
     let (_, legacy_rooms, err) = mcp_call(&app, &alice, "agent_rooms", json!({})).await;
@@ -1166,7 +1176,7 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
     let hmac_secret = "my-shared-hmac-secret";
     let hmac_url = format!("http://127.0.0.1:{}/hmac", addr.port());
 
-    // Subscribe via MCP `events/subscribe` (standard format triggers challenge verification!)
+    // Subscribe via ChatGPT native MCP `events/subscribe` nested format (triggers challenge verification!)
     let (st, _, sub_rpc) = send_json(
         &app,
         Method::POST,
@@ -1177,16 +1187,29 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
             "id": 10,
             "method": "events/subscribe",
             "params": {
-                "room": "wh-room",
-                "url": std_url,
-                "secret": std_secret,
-                "format": "standard"
+                "name": "message.created",
+                "arguments": { "room": "wh-room" },
+                "delivery": {
+                    "mode": "webhook",
+                    "url": std_url,
+                    "secret": std_secret
+                },
+                "ttlMs": 86400000
             }
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "events/subscribe failed: {sub_rpc}");
     let std_sub_id = sub_rpc["result"]["id"].as_str().unwrap().to_string();
+    assert!(
+        sub_rpc["result"]["refreshBefore"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z'),
+        "refreshBefore must be RFC3339 UTC: {sub_rpc}"
+    );
+    assert_eq!(sub_rpc["result"]["cursor"], Value::Null);
+    assert_eq!(sub_rpc["result"]["truncated"], false);
 
     // Subscribe via MCP `subscribe` tool with hmac-sha256
     let (_, hmac_sub, err) = mcp_call(
@@ -1234,6 +1257,13 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
                 hdrs.get("x-mcp-subscription-id").unwrap().to_str().unwrap(),
                 std_sub_id
             );
+            let parsed_ev: Value = serde_json::from_slice(raw_body).unwrap();
+            assert_eq!(parsed_ev["eventId"], ev_id);
+            assert_eq!(parsed_ev["name"], "message.created");
+            assert_eq!(parsed_ev["cursor"], Value::Null);
+            assert!(parsed_ev["timestamp"].as_str().unwrap().ends_with('Z'));
+            assert_eq!(parsed_ev["data"]["room"], "wh-room");
+            assert_eq!(parsed_ev["data"]["sender"], "alice");
             saw_std = true;
         }
         if let Some(sig) = hdrs.get("x-hub-signature-256").and_then(|v| v.to_str().ok()) {
@@ -1243,12 +1273,15 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
             let mut mac = Hmac::<Sha256>::new_from_slice(hmac_secret.as_bytes()).unwrap();
             mac.update(raw_body);
             assert_eq!(sig, format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
+            let parsed_ev: Value = serde_json::from_slice(raw_body).unwrap();
+            assert_eq!(parsed_ev["name"], "message.created");
+            assert_eq!(parsed_ev["data"]["sender"], "alice");
             saw_hmac = true;
         }
     }
     assert!(saw_std && saw_hmac);
 
-    // Unsubscribe via events/unsubscribe
+    // Unsubscribe via ChatGPT native events/unsubscribe ({name, arguments, delivery})
     let (st, _, unsub_resp) = send_json(
         &app,
         Method::POST,
@@ -1258,7 +1291,11 @@ async fn webhooks_standard_challenge_hmac_and_ssrf_blocking() {
             "jsonrpc": "2.0",
             "id": 11,
             "method": "events/unsubscribe",
-            "params": { "subscription_id": std_sub_id }
+            "params": {
+                "name": "message.created",
+                "arguments": { "room": "wh-room" },
+                "delivery": { "mode": "webhook", "url": std_url }
+            }
         })),
     )
     .await;

@@ -595,15 +595,16 @@ pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
                 }
 
                 let payload = json!({
-                    "type": "message.created",
-                    "event_id": delivery.id,
-                    "subscription_id": delivery.subscription_id,
-                    "room": delivery.room,
-                    "message_id": delivery.message_id,
-                    "sender": delivery.sender,
-                    "recipient": delivery.recipient,
-                    "seq": delivery.seq,
-                    "created": delivery.created,
+                    "eventId": delivery.id,
+                    "timestamp": crypto::format_rfc3339_utc(delivery.created),
+                    "cursor": Value::Null,
+                    "name": "message.created",
+                    "data": {
+                        "message_id": delivery.message_id,
+                        "room": delivery.room,
+                        "sender": delivery.sender,
+                        "seq": delivery.seq,
+                    }
                 });
 
                 let status = match send_webhook(

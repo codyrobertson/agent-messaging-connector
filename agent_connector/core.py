@@ -169,6 +169,9 @@ class Relay:
             d.execute('DELETE FROM codes WHERE agent=?', (agent,))
             d.execute('UPDATE grants SET revoked=1 WHERE agent=?', (agent,))
         return {'revoked': agent}
+    def invitation_client(self, agent, client):
+        return True
+
     def start(self, p):
         require(p.get('client_id') in self.config['clients'])
         require(p.get('redirect_uri') in self.config['clients'][p['client_id']])
@@ -198,6 +201,7 @@ class Relay:
             require(r and i)
             p = json.loads(r['payload'])
             require(set(p['scope'].split()) <= set(json.loads(i['scopes'])))
+            require(self.invitation_client(i['agent'], p['client_id']))
             d.execute('DELETE FROM invites WHERE hash=?', (i['hash'],))
             d.execute('DELETE FROM requests WHERE hash=?', (r['hash'],))
             d.execute('INSERT INTO codes VALUES(?,?,?,?)', (digest(code), i['agent'], canonical(p), time.time()+120))

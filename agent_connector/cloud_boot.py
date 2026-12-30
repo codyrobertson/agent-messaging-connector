@@ -45,7 +45,10 @@ def main():
     except OSError:
         raise SystemExit("Could not prepare /data/host or drop privileges.") from None
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from agent_connector.cloud import serve
+    if os.environ.get("CLANKER_MODE") == "grok-isolated-v1":
+        from agent_connector.grok import serve
+    else:
+        from agent_connector.cloud import serve
     serve(os.environ, DATA)
 
 

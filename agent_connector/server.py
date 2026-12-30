@@ -80,7 +80,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
     # The trusted ingress can apply its own per-client and bandwidth limits.
     budgets = {path: Budget(rate) for path, rate in {
         '/oauth/authorize': 60, '/oauth/token': 120, '/oauth/revoke': 60,
-        '/admin/invite': 60, '/admin/revoke': 60, '/health': 120,
+        '/admin/invite': 60, '/admin/revoke': 60, '/health': 120, '/oauth/register': 12,
         '/mcp': 1200, 'other': 300,
     }.items()}
     approvals = Budget(60)
@@ -195,7 +195,10 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 if path in ('/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp'):
                     return self.reply(200,{'resource':base+'/mcp','authorization_servers':[base],'scopes_supported':sorted(getattr(self.server,'scopes',SCOPES)),'bearer_methods_supported':['header']})
                 if path == '/.well-known/oauth-authorization-server':
-                    return self.reply(200,{'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','revocation_endpoint':base+'/oauth/revoke','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'token_endpoint_auth_methods_supported':['none'],'code_challenge_methods_supported':['S256'],'scopes_supported':sorted(getattr(self.server,'scopes',SCOPES)),'authorization_response_iss_parameter_supported':True,'client_id_metadata_document_supported':relay.config.get('cimd',False)})
+                    metadata={'issuer':base,'authorization_endpoint':base+'/oauth/authorize','token_endpoint':base+'/oauth/token','revocation_endpoint':base+'/oauth/revoke','response_types_supported':['code'],'grant_types_supported':['authorization_code','refresh_token'],'token_endpoint_auth_methods_supported':['none'],'code_challenge_methods_supported':['S256'],'scopes_supported':sorted(getattr(self.server,'scopes',SCOPES)),'authorization_response_iss_parameter_supported':True,'client_id_metadata_document_supported':relay.config.get('cimd',False)}
+                    if hasattr(relay, 'register_client'):
+                        metadata.update(registration_endpoint=base+'/oauth/register', client_id_metadata_document_supported=True)
+                    return self.reply(200,metadata)
                 if path == '/oauth/authorize':
                     p=self.form(urlsplit(self.path).query)
                     require(set(p.get('scope','').split()) <= getattr(self.server,'scopes',SCOPES))
@@ -230,6 +233,12 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 require(len(payload) == n)
                 raw = payload.decode()
                 path=urlsplit(self.path).path
+                if path == '/oauth/register' and hasattr(relay, 'register_client'):
+                    require(self.headers.get('Content-Type','').split(';')[0] == 'application/json')
+                    try:
+                        return self.reply(201, relay.register_client(json.loads(raw)))
+                    except (Denied,ValueError,TypeError,KeyError,AttributeError):
+                        return self.reply(400,{'error':'invalid_client_metadata'})
                 if path.startswith('/oauth/'):
                     require(self.headers.get('Content-Type','').split(';')[0] == 'application/x-www-form-urlencoded')
                     p=self.form(raw)

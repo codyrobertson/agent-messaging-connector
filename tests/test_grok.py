@@ -54,6 +54,12 @@ class GrokTests(unittest.TestCase):
                 self.assertEqual(response.status,201)
                 client=json.load(response)['client_id']
                 self.assertTrue(client.startswith('grok-'))
+                from urllib.parse import urlencode
+                params={'client_id':client,'redirect_uri':CALLBACK,'response_type':'code',
+                    'code_challenge_method':'S256','code_challenge':challenge('v'*64),'state':'test'}
+                form=urlopen(url+'/oauth/authorize?'+urlencode(params))
+                self.assertEqual(form.status,200)
+                self.assertIn(b'One-use invitation',form.read())
                 with self.assertRaises(HTTPError) as exc:
                     urlopen(Request(url+'/mcp',data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
                                    headers={'Content-Type':'application/json'}))

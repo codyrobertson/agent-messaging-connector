@@ -13,13 +13,15 @@ from agent_connector import grok
 from agent_connector.core import Denied,challenge,digest
 from agent_connector.server import build_server
 
-BASE='https://relay.example.net'
-CALLBACK='https://grok.com/oauth/callback'
-WEBHOOK='https://grok.com/routines/hook'
+BASE='https://relay.example.test'
+CALLBACK='https://grok.example.test/oauth/callback'
+WEBHOOK='https://grok.example.test/routines/hook'
 SECRET='a-valid-synthetic-secret'
 
 class GrokTests(unittest.TestCase):
     def setUp(self):
+        self.domains=patch.object(grok,'GROK_DOMAINS',('grok.example.test','x.example.test'))
+        self.domains.start();self.addCleanup(self.domains.stop)
         self.tmp=tempfile.TemporaryDirectory()
         self.path=Path(self.tmp.name)/'relay.db'
         self.relay=grok.GrokRelay(self.path,BASE,WEBHOOK,SECRET)
@@ -57,9 +59,24 @@ class GrokTests(unittest.TestCase):
                                    headers={'Content-Type':'application/json'}))
                 self.assertEqual(exc.exception.code,401)
             finally: server.shutdown();t.join()
+    def test_single_resource_compatibility(self):
+        cid=self.register(); self.relay.bootstrap(grok.GUEST,digest('guest-code'))
+        verifier='v'*64
+        p={'client_id':cid,'redirect_uri':CALLBACK,'response_type':'code','code_challenge_method':'S256',
+           'code_challenge':challenge(verifier),'state':'test'}
+        with self.assertRaisesRegex(Denied,'oauth_resource_mismatch'):
+            self.relay.start({**p,'resource':'https://wrong.example.test/mcp'})
+        req=self.relay.start(p)
+        approved=self.relay.approve(req,'guest-code')
+        code=parse_qs(urlsplit(approved).query)['code'][0]
+        token=self.relay.exchange({'grant_type':'authorization_code','client_id':cid,
+            'redirect_uri':CALLBACK,'code':code,'code_verifier':verifier})['access_token']
+        self.assertEqual(self.relay.rooms(token)['agent'],grok.GUEST)
+        with self.assertRaisesRegex(Denied,'oauth_s256_pkce_required'):
+            self.relay.start({**p,'code_challenge_method':'plain'})
     def test_reject_bad_redirects(self):
-        for url in ['https://grok.com.evil.com/callback','https://grok.com@evil.com/callback','http://grok.com/callback',
-                    'https://grok.com:444/callback','https://127.0.0.1/callback','https://grok.com/','https://grok.com/callback#bad']:
+        for url in ['https://grok.example.test.evil.example.test/callback','https://grok.example.test@evil.example.test/callback','http://grok.example.test/callback',
+                    'https://grok.example.test:444/callback','https://127.0.0.1/callback','https://grok.example.test/','https://grok.example.test/callback#bad']:
             with self.assertRaises(Denied): self.relay.register_client({'redirect_uris':[url]})
         with self.assertRaises(Denied): self.relay.register_client({'redirect_uris':[CALLBACK],'token_endpoint_auth_method':'client_secret_basic'})
     def test_invites_bound_and_restart(self):

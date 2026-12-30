@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import cimd
 from .cloud_config import _public_domain
-from .core import Relay, SCOPES, canonical, digest, fresh, require
+from .core import Denied, Relay, SCOPES, canonical, digest, fresh, require
 from .host import CHATGPT_CLIENT, CHATGPT_RECEIVER
 from .operations import Operations
 from .server import build_server
@@ -85,13 +85,37 @@ class GrokRelay(Relay):
                     grant_types=['authorization_code','refresh_token'],response_types=['code'],scope=' '.join(sorted(SCOPES)))
 
     def start(self,p):
-        if p.get('client_id')==CHATGPT_CLIENT:
-            cimd.verify(CHATGPT_CLIENT,[CHATGPT_REDIRECT])
+        # This isolated issuer serves exactly one resource. Legacy OAuth clients
+        # sometimes omit RFC8707 resource; bind omissions to that resource only.
+        # A nonempty mismatched resource is always denied.
+        p={**p, 'resource':p.get('resource') or self.config['public_url']+'/mcp',
+           'scope':p.get('scope') or ' '.join(sorted(SCOPES))}
+        client=p.get('client_id','')
+        require(client in self.config['clients'],'oauth_client_unregistered')
+        require(p.get('redirect_uri') in self.config['clients'][client],'oauth_redirect_not_registered')
+        require(p['resource']==self.config['public_url']+'/mcp','oauth_resource_mismatch')
+        require(p.get('response_type')=='code','oauth_response_type_required')
+        require(p.get('code_challenge_method')=='S256' and
+                re.fullmatch('[A-Za-z0-9_-]{43}',p.get('code_challenge','')),'oauth_s256_pkce_required')
+        require(1<=len(p.get('state',''))<=512,'oauth_state_required')
+        require(set(p['scope'].split())<=SCOPES,'oauth_scope_unsupported')
+        if client==CHATGPT_CLIENT:
+            try: cimd.verify(CHATGPT_CLIENT,[CHATGPT_REDIRECT])
+            except Denied: raise Denied('oauth_chatgpt_metadata_failed') from None
         else:
-            require(p.get('client_id','').startswith('grok-'))
-            # Some clients omit scope; choose the three non-admin advertised scopes.
-            p={**p, 'scope':p.get('scope') or ' '.join(sorted(SCOPES))}
+            require(client.startswith('grok-'),'oauth_client_unregistered')
         return super().start(p)
+
+    def exchange(self,p):
+        # Same singleton binding in the token request; cannot change audience.
+        return super().exchange({**p, 'resource':p.get('resource') or self.config['public_url']+'/mcp'})
+
+    @staticmethod
+    def public_oauth_error(exc):
+        allowed={'oauth_client_unregistered','oauth_redirect_not_registered','oauth_resource_mismatch',
+                 'oauth_response_type_required','oauth_s256_pkce_required','oauth_state_required',
+                 'oauth_scope_unsupported','oauth_chatgpt_metadata_failed'}
+        return str(exc) if isinstance(exc,Denied) and str(exc) in allowed else 'oauth_invalid_request'
 
     def invitation_client(self,agent,client):
         return (agent==HOST and client==CHATGPT_CLIENT) or (agent==GUEST and client.startswith('grok-'))

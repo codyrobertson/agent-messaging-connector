@@ -201,7 +201,7 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                     return self.reply(200,metadata)
                 if path == '/oauth/authorize':
                     p=self.form(urlsplit(self.path).query)
-                    require(set(p.get('scope','').split()) <= getattr(self.server,'scopes',SCOPES))
+                    require(set(p.get('scope','').split()) <= getattr(self.server,'scopes',SCOPES),'oauth_scope_unsupported')
                     if not starts.acquire(False):
                         return self.reply(503, {'error': 'Busy'}, headers={'Retry-After': '2'})
                     try:
@@ -219,7 +219,12 @@ def build_server(relay,bind=('127.0.0.1',8080),transport=post,*,admin_enabled=Tr
                 if path == '/mcp':
                     return self.reply(405,{'error':'SSE stream not offered; POST JSON supported'},'application/json',{'Allow':'POST'})
                 return self.reply(404,{'error':'Not found'})
-            except (Denied,ValueError,TypeError,KeyError,AttributeError,CookieError):
+            except (Denied,ValueError,TypeError,KeyError,AttributeError,CookieError) as exc:
+                if urlsplit(self.path).path == '/oauth/authorize' and hasattr(relay,'public_oauth_error'):
+                    reason=relay.public_oauth_error(exc)
+                    # No query, state, challenge, credential, callback or message in logs.
+                    print(json.dumps({'event':'grok_oauth_denied','reason':reason}), flush=True)
+                    return self.reply(400,{'error':'invalid_request','error_description':reason})
                 return self.reply(400,{'error':'Invalid request'})
         def do_POST(self):
             try:

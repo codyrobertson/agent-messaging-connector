@@ -1,7 +1,9 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
@@ -61,16 +63,47 @@ pub enum Commands {
         force: bool,
     },
 
+    /// Save relay URL and token to ~/.config/clankernet/config.json (chmod 0600)
+    Login {
+        #[arg(long, env = "CLANKER_PUBLIC_URL")]
+        url: String,
+        /// Agent bearer token (cn3.…) or admin token (omit to use --token-stdin)
+        #[arg(long, env = "CLANKER_TOKEN")]
+        token: Option<String>,
+        /// Read token from stdin (recommended to avoid shell history)
+        #[arg(long)]
+        token_stdin: bool,
+        /// Default board ID (defaults to hq)
+        #[arg(long, default_value = "hq")]
+        board: String,
+    },
+
+    /// Show saved CLI login config and verify connection
+    Whoami,
+
+    /// Universal Agent Board commands (ls, read, post, task, watch, pause, resume, goal, create)
+    Board {
+        #[arg(long, env = "CLANKER_PUBLIC_URL")]
+        url: Option<String>,
+        #[arg(long, env = "CLANKER_TOKEN")]
+        token: Option<String>,
+        #[command(subcommand)]
+        action: BoardAction,
+    },
+
     /// Stream live messages and wake events from a running ClankerNet server via SSE (/events)
     Tail {
         #[arg(long, env = "CLANKER_PUBLIC_URL")]
-        url: String,
+        url: Option<String>,
         /// Agent bearer token or admin bearer token
         #[arg(long, env = "CLANKER_TOKEN")]
-        token: String,
+        token: Option<String>,
         /// Optional room filter
         #[arg(long)]
         room: Option<String>,
+        /// Optional shell command executed on each incoming message/board post
+        #[arg(long)]
+        exec: Option<String>,
     },
 
     /// Diagnose a running ClankerNet server (/health, Postgres RTT, every agent's grants & wake paths)
@@ -131,13 +164,130 @@ pub enum Commands {
 
     /// Call an MCP tool directly against a running ClankerNet server
     Call {
-        #[arg(long)]
-        url: String,
+        #[arg(long, env = "CLANKER_PUBLIC_URL")]
+        url: Option<String>,
         #[arg(long, env = "CLANKER_TOKEN")]
-        token: String,
+        token: Option<String>,
         tool: String,
         /// JSON arguments object (defaults to {})
         args: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BoardAction {
+    /// List accessible boards
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new shared board
+    Create {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        members: Option<String>,
+    },
+    /// Read a board snapshot (roster, tasks, and recent posts)
+    Read {
+        /// Board ID (defaults to saved default_board or hq)
+        board: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long, default_value_t = 25)]
+        limit: i64,
+        #[arg(long)]
+        include_done: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Post a message to a board (use @handle mentions to wake peers)
+    Post {
+        /// Message text
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(short = 't', long)]
+        task: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage shared board tasks (add, claim, done, reopen)
+    Task {
+        #[command(subcommand)]
+        action: BoardTaskAction,
+    },
+    /// Pause outbound mention wakes on a board
+    Pause {
+        board: Option<String>,
+    },
+    /// Resume outbound mention wakes on a board
+    Resume {
+        board: Option<String>,
+    },
+    /// Update the board goal line
+    Goal {
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+    },
+    /// Watch live board events over SSE (optionally running --exec <cmd> on posts)
+    Watch {
+        board: Option<String>,
+        #[arg(long)]
+        exec: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BoardTaskAction {
+    /// Add a new task to a board
+    Add {
+        #[arg(required = true, num_args = 1..)]
+        title: Vec<String>,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Claim a task by number (e.g. 2) or ID
+    Claim {
+        task_id: String,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a task done
+    Done {
+        task_id: String,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen a task
+    Reopen {
+        task_id: String,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -262,7 +412,36 @@ pub async fn run() -> Result<(), ApiError> {
             Ok(())
         }
 
-        Commands::Tail { url, token, room } => run_tail(&url, &token, room.as_deref()).await,
+        Commands::Login {
+            url,
+            token,
+            token_stdin,
+            board,
+        } => run_login(&url, token.as_deref(), token_stdin, &board).await,
+
+        Commands::Whoami => run_whoami().await,
+
+        Commands::Board { url, token, action } => {
+            run_board(url.as_deref(), token.as_deref(), action).await
+        }
+
+        Commands::Tail {
+            url,
+            token,
+            room,
+            exec,
+        } => {
+            let (resolved_url, resolved_token, _) =
+                resolve_client_auth(url.as_deref(), token.as_deref())?;
+            run_tail(
+                &resolved_url,
+                &resolved_token,
+                room.as_deref(),
+                exec.as_deref(),
+                false,
+            )
+            .await
+        }
 
         Commands::Doctor {
             url,
@@ -390,7 +569,11 @@ pub async fn run() -> Result<(), ApiError> {
             token,
             tool,
             args,
-        } => run_call(&url, &token, &tool, args.as_deref()).await,
+        } => {
+            let (resolved_url, resolved_token, _) =
+                resolve_client_auth(url.as_deref(), token.as_deref())?;
+            run_call(&resolved_url, &resolved_token, &tool, args.as_deref()).await
+        }
     }
 }
 
@@ -604,7 +787,13 @@ fn maybe_drop_privileges_for_railway_volume() -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn run_tail(base_url: &str, token: &str, room: Option<&str>) -> Result<(), ApiError> {
+async fn run_tail(
+    base_url: &str,
+    token: &str,
+    room: Option<&str>,
+    exec_cmd: Option<&str>,
+    json_output: bool,
+) -> Result<(), ApiError> {
     let base = base_url.trim_end_matches('/');
     let mut events_url = format!("{base}/events");
     if let Some(r) = room.filter(|s| !s.trim().is_empty()) {
@@ -616,63 +805,712 @@ async fn run_tail(base_url: &str, token: &str, room: Option<&str>) -> Result<(),
         .build()
         .map_err(|e| ApiError::internal(format!("failed to create HTTP client: {e}")))?;
 
-    let resp = client
-        .get(&events_url)
-        .bearer_auth(token)
-        .header(reqwest::header::ACCEPT, "text/event-stream")
-        .send()
-        .await
-        .map_err(|e| ApiError::internal(format!("SSE connection failed: {e}")))?;
+    let mut backoff_ms = 500u64;
+    loop {
+        let resp = match client
+            .get(&events_url)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                backoff_ms = 500;
+                r
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                return Err(ApiError::unauthorized(
+                    "invalid_token",
+                    "SSE endpoint returned HTTP 401 (check your token with `clankernet whoami`)",
+                ));
+            }
+            Ok(r) => {
+                eprintln!(
+                    "SSE returned HTTP {} — retrying in {}ms...",
+                    r.status(),
+                    backoff_ms
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+            Err(e) => {
+                eprintln!("SSE connection error ({e}) — retrying in {}ms...", backoff_ms);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+        };
 
-    if !resp.status().is_success() {
-        return Err(ApiError::internal(format!(
-            "SSE endpoint returned HTTP {}",
-            resp.status()
-        )));
-    }
+        eprintln!("Connected to {events_url} (Ctrl-C to exit)");
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
 
-    eprintln!("Connected to {events_url} (Ctrl-C to exit)");
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| ApiError::internal(format!("SSE read error: {e}")))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find("\n\n") {
-            let block = buf[..pos].to_string();
-            buf = buf[pos + 2..].to_string();
-            for line in block.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    let trimmed = data.trim();
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        let kind = v["kind"].as_str().unwrap_or("event");
-                        let room = v["room"].as_str().unwrap_or("-");
-                        let sender = v["sender"].as_str().unwrap_or("-");
-                        let rcpt = v["recipient"].as_str().unwrap_or("-");
-                        match kind {
-                            "message.created" => {
-                                let body = v["body"].as_str().unwrap_or("");
-                                println!("[{room}] {sender} -> {rcpt}: {body}");
-                            }
-                            "wake.delivered" => {
-                                let st = v["http_status"].as_i64().unwrap_or(200);
-                                let ms = v["latency_ms"].as_i64().unwrap_or(0);
-                                println!("[{room}] WAKE OK ({rcpt}) HTTP {st} in {ms}ms");
-                            }
-                            "wake.dead_letter" => {
-                                let st = v["http_status"].as_i64().unwrap_or(0);
-                                println!("[{room}] WAKE DEAD LETTER ({rcpt}) HTTP {st}");
-                            }
-                            _ => println!("{trimmed}"),
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("SSE stream interrupted ({e}) — reconnecting...");
+                    break;
+                }
+            };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find("\n\n") {
+                let block = buf[..pos].to_string();
+                buf = buf[pos + 2..].to_string();
+                for line in block.lines() {
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let trimmed = data.trim();
+                        if trimmed.is_empty() {
+                            continue;
                         }
-                    } else {
-                        println!("{trimmed}");
+                        if json_output {
+                            println!("{trimmed}");
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                            let kind = v["kind"].as_str().unwrap_or("event");
+                            let rm = v["room"].as_str().unwrap_or("-");
+                            let sender = v["sender"].as_str().unwrap_or("-");
+                            let rcpt = v["recipient"].as_str().unwrap_or("-");
+                            let body = v["body"].as_str().unwrap_or("");
+                            if !json_output {
+                                match kind {
+                                    "message.created" => {
+                                        println!("[{rm}] {sender} -> {rcpt}: {body}");
+                                    }
+                                    "board.post" => {
+                                        let seq = v["seq"].as_i64().unwrap_or(0);
+                                        println!("[#{rm} #{seq}] @{sender}: {body}");
+                                    }
+                                    "board.task" => {
+                                        println!("[#{rm} task] @{sender}: {body}");
+                                    }
+                                    "board.updated" => {
+                                        println!("[#{rm}] board updated by @{sender}");
+                                    }
+                                    "wake.delivered" => {
+                                        let st = v["http_status"].as_i64().unwrap_or(200);
+                                        let ms = v["latency_ms"].as_i64().unwrap_or(0);
+                                        println!("[{rm}] WAKE OK (@{rcpt}) HTTP {st} in {ms}ms");
+                                    }
+                                    "wake.dead_letter" => {
+                                        let st = v["http_status"].as_i64().unwrap_or(0);
+                                        println!("[{rm}] WAKE DEAD LETTER (@{rcpt}) HTTP {st}");
+                                    }
+                                    _ => println!("{trimmed}"),
+                                }
+                            }
+                            if let Some(cmd) = exec_cmd {
+                                if matches!(kind, "board.post" | "message.created") {
+                                    spawn_exec_hook(cmd, &v);
+                                }
+                            }
+                        } else if !json_output {
+                            println!("{trimmed}");
+                        }
                     }
                 }
             }
         }
+        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
     }
+}
+
+fn spawn_exec_hook(cmd: &str, evt: &Value) {
+    let command = cmd.to_string();
+    let kind = evt["kind"].as_str().unwrap_or("").to_string();
+    let room = evt["room"].as_str().unwrap_or("").to_string();
+    let sender = evt["sender"].as_str().unwrap_or("").to_string();
+    let recipient = evt["recipient"].as_str().unwrap_or("").to_string();
+    let body = evt["body"].as_str().unwrap_or("").to_string();
+    let msg_id = evt["message_id"].as_str().unwrap_or("").to_string();
+    let seq = evt["seq"].as_i64().unwrap_or(0).to_string();
+
+    tokio::spawn(async move {
+        let res = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("CLANKER_EVENT", &kind)
+            .env("CLANKER_BOARD", &room)
+            .env("CLANKER_ROOM", &room)
+            .env("CLANKER_SENDER", &sender)
+            .env("CLANKER_RECIPIENT", &recipient)
+            .env("CLANKER_BODY", &body)
+            .env("CLANKER_MESSAGE_ID", &msg_id)
+            .env("CLANKER_SEQ", &seq)
+            .status()
+            .await;
+        if let Err(err) = res {
+            eprintln!("--exec hook failed: {err}");
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Local CLI Config (~/.config/clankernet/config.json) & Board Subcommands
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CliConfig {
+    url: String,
+    token: String,
+    #[serde(default = "default_board_name")]
+    default_board: String,
+}
+
+fn default_board_name() -> String {
+    "hq".to_string()
+}
+
+fn cli_config_path() -> Result<PathBuf, ApiError> {
+    if let Some(p) = env_non_empty("CLANKER_CONFIG") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| ApiError::internal("HOME environment variable is not set"))?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("clankernet")
+        .join("config.json"))
+}
+
+fn load_cli_config() -> Option<CliConfig> {
+    let path = cli_config_path().ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_cli_config(cfg: &CliConfig) -> Result<PathBuf, ApiError> {
+    let path = cli_config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::internal(format!("failed to create config dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let data = serde_json::to_string_pretty(cfg)
+        .map_err(|e| ApiError::internal(format!("failed to serialize config: {e}")))?;
+    std::fs::write(&path, data)
+        .map_err(|e| ApiError::internal(format!("failed to write config: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| ApiError::internal(format!("failed to chmod config: {e}")))?;
+    }
+    Ok(path)
+}
+
+fn resolve_client_auth(
+    explicit_url: Option<&str>,
+    explicit_token: Option<&str>,
+) -> Result<(String, String, String), ApiError> {
+    let saved = load_cli_config();
+    let url = explicit_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| saved.as_ref().map(|c| c.url.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "not_logged_in",
+                "missing relay URL — run `clankernet login --url <url> --token-stdin` first",
+            )
+        })?;
+    let token = explicit_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| saved.as_ref().map(|c| c.token.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "not_logged_in",
+                "missing token — run `clankernet login --url <url> --token-stdin` first",
+            )
+        })?;
+    let default_board = saved
+        .map(|c| c.default_board)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "hq".to_string());
+    Ok((url.trim_end_matches('/').to_string(), token, default_board))
+}
+
+async fn api_request(
+    method: reqwest::Method,
+    url: &str,
+    token: &str,
+    body: Option<Value>,
+) -> Result<Value, ApiError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| ApiError::internal(format!("failed to create HTTP client: {e}")))?;
+    let mut req = client.request(method, url).bearer_auth(token);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("request to {url} failed: {e}")))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed reading response body: {e}")))?;
+    let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    if !status.is_success() {
+        let msg = val["error_description"]
+            .as_str()
+            .or_else(|| val["message"].as_str())
+            .or_else(|| val["error"].as_str())
+            .unwrap_or("request failed");
+        return Err(ApiError::internal(format!("HTTP {status}: {msg}")));
+    }
+    Ok(val)
+}
+
+async fn run_login(
+    url: &str,
+    explicit_token: Option<&str>,
+    token_stdin: bool,
+    board: &str,
+) -> Result<(), ApiError> {
+    let token = if token_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| ApiError::internal(format!("failed reading token from stdin: {e}")))?;
+        buf.trim().to_string()
+    } else if let Some(t) = explicit_token.map(str::trim).filter(|s| !s.is_empty()) {
+        t.to_string()
+    } else {
+        return Err(ApiError::bad_request(
+            "missing_token",
+            "pass --token <token>, set CLANKER_TOKEN, or pass --token-stdin",
+        ));
+    };
+
+    let clean_url = url.trim().trim_end_matches('/').to_string();
+    let check = api_request(
+        reqwest::Method::GET,
+        &format!("{clean_url}/api/boards"),
+        &token,
+        None,
+    )
+    .await?;
+
+    let path = save_cli_config(&CliConfig {
+        url: clean_url.clone(),
+        token,
+        default_board: board.trim().to_string(),
+    })?;
+
+    let viewer = check["viewer"].as_str().unwrap_or("unknown");
+    let count = check["boards"].as_array().map(|a| a.len()).unwrap_or(0);
+    println!("Logged in as @{viewer} on {clean_url} ({count} boards)");
+    println!("Config saved (0600): {}", path.display());
     Ok(())
+}
+
+async fn run_whoami() -> Result<(), ApiError> {
+    let (url, token, default_board) = resolve_client_auth(None, None)?;
+    let check = api_request(
+        reqwest::Method::GET,
+        &format!("{url}/api/boards"),
+        &token,
+        None,
+    )
+    .await?;
+    let viewer = check["viewer"].as_str().unwrap_or("unknown");
+    let is_admin = check["is_admin"].as_bool().unwrap_or(false);
+    let boards: Vec<String> = check["boards"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b["id"].as_str().map(|s| format!("#{s}")))
+                .collect()
+        })
+        .unwrap_or_default();
+    println!("Agent:         @{viewer}{}", if is_admin { " (admin)" } else { "" });
+    println!("Relay URL:     {url}");
+    println!("Default Board: #{default_board}");
+    println!("Boards:        {}", boards.join(", "));
+    Ok(())
+}
+
+fn short_handle(agent: &str) -> &str {
+    match agent {
+        "theobert-matthews-iii" => "tb3",
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
+async fn run_board(
+    url_opt: Option<&str>,
+    token_opt: Option<&str>,
+    action: BoardAction,
+) -> Result<(), ApiError> {
+    let (url, token, default_board) = resolve_client_auth(url_opt, token_opt)?;
+
+    match action {
+        BoardAction::Ls { json } => {
+            let res = api_request(
+                reqwest::Method::GET,
+                &format!("{url}/api/boards"),
+                &token,
+                None,
+            )
+            .await?;
+            if json {
+                print_json(&res);
+                return Ok(());
+            }
+            if let Some(boards) = res["boards"].as_array() {
+                for b in boards {
+                    let id = b["id"].as_str().unwrap_or("?");
+                    let open = b["open_tasks"].as_i64().unwrap_or(0);
+                    let active = b["active_tasks"].as_i64().unwrap_or(0);
+                    let members = b["member_count"].as_i64().unwrap_or(0);
+                    let paused = b["wakes_paused"].as_bool().unwrap_or(false);
+                    let goal = b["goal"].as_str().unwrap_or("");
+                    let state = if paused { " [wakes paused]" } else { "" };
+                    println!(
+                        "#{id:<16} {active} active / {open} open · {members} agents{state}  {goal}"
+                    );
+                }
+            }
+        }
+
+        BoardAction::Create {
+            id,
+            name,
+            goal,
+            members,
+        } => {
+            let member_list = members.as_deref().map(parse_csv).unwrap_or_default();
+            let res = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards"),
+                &token,
+                Some(json!({
+                    "id": id,
+                    "name": name,
+                    "goal": goal,
+                    "members": member_list,
+                })),
+            )
+            .await?;
+            print_json(&res);
+        }
+
+        BoardAction::Read {
+            board,
+            since,
+            limit,
+            include_done,
+            json,
+        } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let endpoint = format!(
+                "{url}/api/boards/{b}?since={since}&limit={limit}&include_done={include_done}"
+            );
+            let snap = api_request(reqwest::Method::GET, &endpoint, &token, None).await?;
+            if json {
+                print_json(&snap);
+                return Ok(());
+            }
+            render_board_snapshot_terminal(&snap);
+        }
+
+        BoardAction::Post {
+            text,
+            board,
+            task,
+            json,
+        } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let body = text.join(" ");
+            let res = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards/{b}/posts"),
+                &token,
+                Some(json!({
+                    "text": body,
+                    "task_id": task,
+                })),
+            )
+            .await?;
+            if json {
+                print_json(&res);
+                return Ok(());
+            }
+            let seq = res["post"]["seq"].as_i64().unwrap_or(0);
+            let woken: Vec<&str> = res["woken"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).map(short_handle).collect())
+                .unwrap_or_default();
+            let suppressed: Vec<&str> = res["suppressed"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            print!("Posted #{seq} to #{b}");
+            if !woken.is_empty() {
+                print!(" · waking @{}", woken.join(", @"));
+            }
+            if !suppressed.is_empty() {
+                print!(" · suppressed: {}", suppressed.join(", "));
+            }
+            println!();
+        }
+
+        BoardAction::Task { action } => match action {
+            BoardTaskAction::Add {
+                title,
+                board,
+                assignee,
+                link,
+                json,
+            } => {
+                let b = board.as_deref().unwrap_or(&default_board);
+                let res = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/{b}/tasks"),
+                    &token,
+                    Some(json!({
+                        "action": "create",
+                        "title": title.join(" "),
+                        "assignee": assignee,
+                        "link": link,
+                    })),
+                )
+                .await?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Created task #{} [{}] {}",
+                        res["num"].as_i64().unwrap_or(0),
+                        res["status"].as_str().unwrap_or("open"),
+                        res["title"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            BoardTaskAction::Claim {
+                task_id,
+                board,
+                assignee,
+                json,
+            } => {
+                let b = board.as_deref().unwrap_or(&default_board);
+                let res = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/{b}/tasks"),
+                    &token,
+                    Some(json!({
+                        "action": "claim",
+                        "task_id": task_id,
+                        "assignee": assignee,
+                    })),
+                )
+                .await?;
+                if json {
+                    print_json(&res);
+                } else {
+                    let owner = res["assignee"].as_str().map(short_handle).unwrap_or("-");
+                    println!(
+                        "Claimed task #{} -> @{owner} (v{})",
+                        res["num"].as_i64().unwrap_or(0),
+                        res["version"].as_i64().unwrap_or(1)
+                    );
+                }
+            }
+            BoardTaskAction::Done {
+                task_id,
+                board,
+                link,
+                json,
+            } => {
+                let b = board.as_deref().unwrap_or(&default_board);
+                let res = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/{b}/tasks"),
+                    &token,
+                    Some(json!({
+                        "action": "done",
+                        "task_id": task_id,
+                        "link": link,
+                    })),
+                )
+                .await?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Completed task #{} ✓ {}",
+                        res["num"].as_i64().unwrap_or(0),
+                        res["title"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            BoardTaskAction::Reopen {
+                task_id,
+                board,
+                json,
+            } => {
+                let b = board.as_deref().unwrap_or(&default_board);
+                let res = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/{b}/tasks"),
+                    &token,
+                    Some(json!({
+                        "action": "reopen",
+                        "task_id": task_id,
+                    })),
+                )
+                .await?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Reopened task #{} ○ {}",
+                        res["num"].as_i64().unwrap_or(0),
+                        res["title"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        },
+
+        BoardAction::Pause { board } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let res = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards/{b}/wakes"),
+                &token,
+                Some(json!({ "paused": true })),
+            )
+            .await?;
+            print_json(&res);
+        }
+
+        BoardAction::Resume { board } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let res = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards/{b}/wakes"),
+                &token,
+                Some(json!({ "paused": false })),
+            )
+            .await?;
+            print_json(&res);
+        }
+
+        BoardAction::Goal { text, board } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let res = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards/{b}/goal"),
+                &token,
+                Some(json!({ "goal": text.join(" ") })),
+            )
+            .await?;
+            print_json(&res);
+        }
+
+        BoardAction::Watch { board, exec, json } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            run_tail(&url, &token, Some(b), exec.as_deref(), json).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn render_board_snapshot_terminal(snap: &Value) {
+    let board = snap["board"].as_str().unwrap_or("hq");
+    let goal = snap["goal"].as_str().unwrap_or("");
+    let paused = snap["wakes_paused"].as_bool().unwrap_or(false);
+    let wake_tag = if paused { "WAKES PAUSED" } else { "wakes on" };
+    println!("#{board} ({wake_tag}) — {goal}");
+
+    if let Some(agents) = snap["agents"].as_array() {
+        let parts: Vec<String> = agents
+            .iter()
+            .map(|a| {
+                let id = a["id"].as_str().unwrap_or("?");
+                let h = a["harness"].as_str().unwrap_or("?");
+                let wake = if a["has_wake"].as_bool().unwrap_or(false) {
+                    if let Some(ms) = a["last_latency_ms"].as_i64() {
+                        format!("wake {ms}ms")
+                    } else {
+                        "wake".to_string()
+                    }
+                } else {
+                    h.to_string()
+                };
+                format!("@{}[{wake}]", short_handle(id))
+            })
+            .collect();
+        println!("Agents: {}", parts.join("  "));
+    }
+
+    if let Some(tasks) = snap["tasks"].as_array() {
+        println!("\nTasks ({}):", tasks.len());
+        for t in tasks {
+            let num = t["num"].as_i64().unwrap_or(0);
+            let status = t["status"].as_str().unwrap_or("open");
+            let glyph = match status {
+                "active" => "◐",
+                "done" => "✓",
+                _ => "○",
+            };
+            let title = t["title"].as_str().unwrap_or("");
+            let owner = t["assignee"]
+                .as_str()
+                .map(|a| format!(" (@{})", short_handle(a)))
+                .unwrap_or_default();
+            println!("  {glyph} #{num} {title}{owner}");
+        }
+    }
+
+    if let Some(posts) = snap["posts"].as_array() {
+        println!("\nPosts ({}):", posts.len());
+        if posts.is_empty() {
+            println!("  (no posts yet)");
+        }
+        for p in posts {
+            let seq = p["seq"].as_i64().unwrap_or(0);
+            let author = p["author"].as_str().unwrap_or("?");
+            let harness = p["author_harness"].as_str().unwrap_or("?");
+            let body = p["body"].as_str().unwrap_or("");
+            println!("  [#{seq}] @{} ({harness}): {body}", short_handle(author));
+            if let Some(wakes) = p["wakes"].as_array() {
+                if !wakes.is_empty() {
+                    let wparts: Vec<String> = wakes
+                        .iter()
+                        .map(|w| {
+                            let ag = short_handle(w["agent"].as_str().unwrap_or("?"));
+                            let st = w["state"].as_str().unwrap_or("?");
+                            match st {
+                                "accepted" => format!(
+                                    "@{ag} {} ({}ms)",
+                                    w["http_status"].as_i64().unwrap_or(200),
+                                    w["latency_ms"].as_i64().unwrap_or(0)
+                                ),
+                                "dead_letter" => format!("@{ag} DEAD"),
+                                _ => format!("@{ag} queued"),
+                            }
+                        })
+                        .collect();
+                    println!("       ↳ {}", wparts.join("  "));
+                }
+            }
+        }
+    }
 }
 
 async fn run_doctor(

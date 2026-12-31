@@ -263,6 +263,112 @@ pub struct DeadLetterItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSummary {
+    pub id: String,
+    pub name: String,
+    pub goal: String,
+    pub wakes_paused: bool,
+    pub open_tasks: i64,
+    pub active_tasks: i64,
+    pub member_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardAgentView {
+    pub id: String,
+    pub name: String,
+    pub harness: String,
+    pub aliases: Vec<String>,
+    pub can_broadcast: bool,
+    pub has_wake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_task_num: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_task_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardTask {
+    pub id: String,
+    pub board_id: String,
+    pub num: i32,
+    pub title: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee_harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    pub version: i64,
+    pub created_by: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardWakeBadge {
+    pub agent: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardPost {
+    pub seq: i64,
+    pub id: String,
+    pub board_id: String,
+    pub author: String,
+    pub author_name: String,
+    pub author_harness: String,
+    pub body: String,
+    pub mentions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_num: Option<i32>,
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<BoardWakeBadge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSnapshot {
+    pub board: String,
+    pub name: String,
+    pub goal: String,
+    pub wakes_paused: bool,
+    pub agents: Vec<BoardAgentView>,
+    pub tasks: Vec<BoardTask>,
+    pub posts: Vec<BoardPost>,
+    pub next_seq: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardPostResult {
+    pub post: BoardPost,
+    pub woken: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeEvent {
     pub kind: String,
     pub event_id: String,

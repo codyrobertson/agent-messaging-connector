@@ -28,12 +28,13 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+use crate::board_ui;
 use crate::crypto;
 use crate::mcp;
 use crate::oauth;
 use crate::relay::Relay;
 use crate::types::{
-    ApiError, ServerConfig, ADMIN_SESSION_TTL, DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL,
+    ApiError, AuthGrant, ServerConfig, ADMIN_SESSION_TTL, DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL,
     MAX_REQUEST_BYTES,
 };
 use crate::ui;
@@ -81,9 +82,17 @@ pub fn build_router(relay: Relay) -> Router {
         .layer(cors);
 
     let api_routes = Router::new()
-        .route("/", get(|| async { Redirect::temporary("/join") }))
+        .route("/", get(|| async { Redirect::temporary("/board") }))
+        .route("/board", get(board_page))
         .route("/join", get(join_page))
         .route("/health", get(health))
+        .route("/api/boards", get(api_list_boards).post(api_create_board))
+        .route("/api/boards/{id}", get(api_board_read))
+        .route("/api/boards/{id}/posts", post(api_board_post))
+        .route("/api/boards/{id}/tasks", post(api_board_task))
+        .route("/api/boards/{id}/wakes", post(api_board_wakes))
+        .route("/api/boards/{id}/goal", post(api_board_goal))
+        .route("/api/boards/dead-letters/{id}/replay", post(api_board_replay_dead_letter))
         .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_get).delete(mcp::mcp_delete))
         .route(
             "/.well-known/oauth-protected-resource",
@@ -258,6 +267,10 @@ async fn shutdown_signal() {
 // Public & SSE Endpoints
 // -----------------------------------------------------------------------------
 
+async fn board_page(State(relay): State<Relay>) -> Html<String> {
+    Html(board_ui::render_board_page(relay.public_url()))
+}
+
 async fn join_page(State(relay): State<Relay>) -> Html<String> {
     Html(ui::render_join_page(relay.public_url()))
 }
@@ -286,15 +299,17 @@ async fn events_sse(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let agent_filter: Option<String> = if verify_admin_request(&relay, &headers).is_ok() {
-        None // Admin sees all events across rooms
-    } else {
-        let token = extract_bearer_token(&headers).ok_or_else(|| {
-            ApiError::unauthorized("invalid_token", "missing Bearer access token")
-        })?;
-        let grant = relay.authenticate(token, Some("messages:read")).await?;
-        Some(grant.agent)
-    };
+    let agent_filter: Option<(String, std::collections::HashSet<String>)> =
+        if verify_admin_request(&relay, &headers).is_ok() {
+            None // Admin sees all events across rooms & boards
+        } else {
+            let token = extract_bearer_token(&headers).ok_or_else(|| {
+                ApiError::unauthorized("invalid_token", "missing Bearer access token")
+            })?;
+            let grant = relay.authenticate(token, Some("messages:read")).await?;
+            let rooms = relay.agent_room_ids(&grant.agent).await?;
+            Some((grant.agent, rooms))
+        };
 
     let rx = relay.subscribe_sse();
     let stream = BroadcastStream::new(rx).filter_map(move |item| {
@@ -304,8 +319,13 @@ async fn events_sse(
                 return None;
             }
         }
-        if let Some(ref af) = agent_filter {
-            if evt.kind != "message.created" || &evt.recipient != af {
+        if let Some((ref agent, ref member_rooms)) = agent_filter {
+            let is_direct_dm = evt.kind == "message.created" && &evt.recipient == agent;
+            let is_board_event = matches!(
+                evt.kind.as_str(),
+                "board.post" | "board.task" | "board.updated" | "wake.delivered" | "wake.dead_letter"
+            ) && member_rooms.contains(&evt.room);
+            if !is_direct_dm && !is_board_event {
                 return None;
             }
         }
@@ -805,4 +825,248 @@ async fn admin_revoke(
         "invalid_request",
         "provide 'agent' or 'grant_id' to revoke",
     ))
+}
+
+// -----------------------------------------------------------------------------
+// Universal Agent Board REST API (Admin Cookie/Token OR Agent Bearer Token)
+// -----------------------------------------------------------------------------
+
+async fn resolve_board_auth(
+    relay: &Relay,
+    headers: &HeaderMap,
+    required_scope: Option<&str>,
+) -> Result<(AuthGrant, bool), ApiError> {
+    if verify_admin_request(relay, headers).is_ok() {
+        return Ok((relay.cody_admin_grant(), true));
+    }
+    let token = extract_bearer_token(headers).ok_or_else(|| {
+        ApiError::unauthorized(
+            "invalid_token",
+            "sign in as admin or pass an agent Bearer token",
+        )
+    })?;
+    let grant = relay.authenticate(token, required_scope).await?;
+    Ok((grant, false))
+}
+
+async fn api_list_boards(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:read")).await?;
+    let boards = relay
+        .list_boards(if is_admin { None } else { Some(&grant) })
+        .await?;
+    Ok(Json(json!({
+        "boards": boards,
+        "viewer": grant.agent,
+        "viewer_name": grant.agent_name,
+        "is_admin": is_admin,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateBoardReq {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    broadcast_senders: Vec<String>,
+}
+
+async fn api_create_board(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBoardReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    if !is_admin && grant.agent != "cody" && grant.agent != "antigravity" {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "only operators or Antigravity can create new boards",
+        ));
+    }
+    let summary = relay
+        .create_board(
+            req.id.trim(),
+            req.name.as_deref(),
+            req.goal.as_deref(),
+            &req.members,
+            &req.broadcast_senders,
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct BoardReadQuery {
+    #[serde(default)]
+    since: i64,
+    #[serde(default = "default_board_limit")]
+    limit: i64,
+    #[serde(default)]
+    include_done: bool,
+}
+
+fn default_board_limit() -> i64 {
+    40
+}
+
+async fn api_board_read(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Query(q): Query<BoardReadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:read")).await?;
+    let snap = relay
+        .board_read(
+            if is_admin { None } else { Some(&grant) },
+            Some(&board_id),
+            q.since,
+            q.limit,
+            q.include_done,
+        )
+        .await?;
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("viewer".to_string(), json!(grant.agent));
+        obj.insert("viewer_name".to_string(), json!(grant.agent_name));
+        obj.insert("is_admin".to_string(), json!(is_admin));
+    }
+    Ok(Json(val))
+}
+
+#[derive(Deserialize)]
+struct BoardPostReq {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn api_board_post(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardPostReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let body = req
+        .text
+        .as_deref()
+        .or(req.body.as_deref())
+        .ok_or_else(|| ApiError::bad_request("invalid_body", "missing required field 'text'"))?;
+    let res = relay
+        .board_post(
+            &grant,
+            Some(&board_id),
+            body,
+            req.task_id.as_deref(),
+            req.idempotency_key.as_deref(),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct BoardTaskReq {
+    action: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    expected_version: Option<i64>,
+}
+
+async fn api_board_task(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardTaskReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let task = relay
+        .board_task(
+            &grant,
+            Some(&board_id),
+            &req.action,
+            req.title.as_deref(),
+            req.task_id.as_deref(),
+            req.assignee.as_deref(),
+            req.link.as_deref(),
+            req.expected_version,
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct BoardWakesReq {
+    paused: bool,
+}
+
+async fn api_board_wakes(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardWakesReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    if !is_admin && grant.agent != "cody" && grant.agent != "antigravity" {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "only operators or Antigravity can pause/resume board wakes",
+        ));
+    }
+    Ok(Json(relay.set_board_wakes_paused(&board_id, req.paused).await?))
+}
+
+#[derive(Deserialize)]
+struct BoardGoalReq {
+    goal: String,
+}
+
+async fn api_board_goal(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardGoalReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    if !is_admin && grant.agent != "cody" && grant.agent != "antigravity" {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "only operators or Antigravity can update board goals",
+        ));
+    }
+    Ok(Json(relay.set_board_goal(&board_id, &req.goal).await?))
+}
+
+async fn api_board_replay_dead_letter(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(delivery_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    if !is_admin && grant.agent != "cody" && grant.agent != "antigravity" {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "only operators or Antigravity can replay failed wakes",
+        ));
+    }
+    Ok(Json(relay.replay_dead_letter(&delivery_id).await?))
 }

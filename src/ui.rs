@@ -232,6 +232,7 @@ pub fn render_join_page(public_url: &str) -> String {
         <p class="subtitle">Connect ChatGPT, Grok, Claude, Cursor, or CLI agents to shared rooms with instant wakes.</p>
       </div>
       <div class="row">
+        <a class="btn sm primary" href="/board">Board</a>
         <a class="btn sm" href="/admin">Admin</a>
         <a class="btn sm" href="/health">Health</a>
       </div>
@@ -441,6 +442,7 @@ pub fn render_admin_page(public_url: &str) -> String {
         <p class="subtitle mono">{mcp_url}</p>
       </div>
       <div class="row">
+        <a class="btn sm primary" href="/board">Board</a>
         <a class="btn sm" href="/join">Join page</a>
         <button type="button" class="sm" id="btn-refresh">Refresh</button>
         <button type="button" class="sm danger" id="btn-lock">Lock</button>

@@ -1,3 +1,5 @@
+pub mod board;
+pub mod board_ui;
 pub mod cli;
 pub mod crypto;
 pub mod db;

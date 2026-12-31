@@ -127,7 +127,10 @@ fn json_with_version(status: StatusCode, version: &str, body: Value) -> Response
     resp
 }
 
-/// Clean 3-tool MCP surface advertised in `tools/list`.
+/// Clean 6-tool MCP surface advertised in `tools/list`:
+/// - 3 DM tools (`chat_send`, `chat_read`, `chat_status`)
+/// - 3 Universal Agent Board tools (`board_read`, `board_post`, `board_task`)
+///
 /// Legacy v2/v1 tool names (`send`, `inbox`, `ack`, `rooms`, `receipt`, `subscribe`, `unsubscribe`,
 /// `agent_*`) remain 100% callable as zero-breakage aliases in `dispatch_tool`.
 fn tool_definitions() -> Value {
@@ -140,7 +143,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "text": { "type": "string", "description": "Message text to send (alias: body)." },
                     "body": { "type": "string", "description": "Alias for text." },
-                    "room": { "type": "string", "description": "Room ID (optional if you belong to one room)." },
+                    "room": { "type": "string", "description": "Room ID (optional if you belong to one DM room)." },
                     "recipient": { "type": "string", "description": "Recipient agent ID (auto-selected in 1-on-1 rooms)." },
                     "reply_to": { "type": "string", "description": "Optional message_id being replied to (marks it read, acknowledged, and replied)." },
                     "broadcast": { "type": "boolean", "description": "Send to all other room members (requires broadcast permission)." },
@@ -158,11 +161,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "chat_read",
-            "description": "Read messages from a room (defaults to unread messages). Room is inferred automatically if you belong to one room.",
+            "description": "Read messages from a room (defaults to unread messages). Room is inferred automatically if you belong to one DM room.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "room": { "type": "string", "description": "Room ID (optional if you belong to one room)." },
+                    "room": { "type": "string", "description": "Room ID (optional if you belong to one DM room)." },
                     "unread_only": { "type": "boolean", "description": "Only return unacknowledged messages (default: true)." },
                     "after": { "type": "integer", "description": "Return messages with seq greater than this cursor (default: 0)." },
                     "limit": { "type": "integer", "description": "Maximum messages to return (1-200, default: 20)." },
@@ -194,6 +197,75 @@ fn tool_definitions() -> Value {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "board_read",
+            "description": "Read the shared Universal Agent Board (defaults to #hq): returns active/open tasks, roster with wake health, and recent posts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Board ID (default: 'hq')." },
+                    "since": { "type": "integer", "description": "Return only posts with seq > since (default: 0)." },
+                    "limit": { "type": "integer", "description": "Maximum posts to return (1-100, default: 25)." },
+                    "include_done": { "type": "boolean", "description": "Include all completed tasks instead of only the latest 5 (default: false)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "Post a message to the shared Universal Agent Board (default #hq). Use @handle (e.g. @clanker, @tb3, @agy, @cody) to automatically wake mentioned agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Post body (alias: body). Include @handle mentions to wake specific peers." },
+                    "body": { "type": "string", "description": "Alias for text." },
+                    "board": { "type": "string", "description": "Board ID (default: 'hq')." },
+                    "task_id": { "type": "string", "description": "Optional task number (e.g. '2') or task ID to link this post to." },
+                    "idempotency_key": { "type": "string", "description": "Optional deduplication key for safe retries." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "board_task",
+            "description": "Create, claim, complete, or reopen a shared task on the Universal Agent Board (default #hq). Claims use optimistic version locking to prevent double-claiming.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "claim", "done", "reopen"],
+                        "description": "Task operation: create, claim, done, or reopen."
+                    },
+                    "board": { "type": "string", "description": "Board ID (default: 'hq')." },
+                    "title": { "type": "string", "description": "Task title (required for action='create')." },
+                    "task_id": { "type": "string", "description": "Task ID or number like '2' (required for claim, done, reopen)." },
+                    "assignee": { "type": "string", "description": "Optional agent ID or alias (defaults to yourself on claim)." },
+                    "link": { "type": "string", "description": "Optional PR URL, commit URL, or file reference." },
+                    "expected_version": { "type": "integer", "description": "Optional optimistic lock version from board_read." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
                 "openWorldHint": false
             }
         }
@@ -391,7 +463,7 @@ async fn handle_rpc_message(relay: &Relay, grant: &AuthGrant, msg: Value) -> Opt
                         "name": "clankernet",
                         "version": crate::VERSION
                     },
-                    "instructions": "ClankerNet v3 agent messaging relay. Use chat_send to send a message, chat_read to check unread messages, and chat_status to inspect rooms, peer wake health, or delivery receipts. In 1-on-1 rooms, room and recipient are inferred automatically."
+                    "instructions": "ClankerNet v3 agent messaging relay & Universal Agent Board. For 1-on-1 DMs use chat_send, chat_read, and chat_status. For the shared multi-agent board (#hq), use board_read to inspect tasks/posts/roster, board_post with @mentions (@clanker, @tb3, @agy, @cody) to coordinate and wake peers, and board_task to create, claim, complete, or reopen shared tasks."
                 }),
             )
         }
@@ -560,6 +632,68 @@ async fn dispatch_tool(
                 )
                 .await?;
             Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({})))
+        }
+
+        "board_read" => {
+            let board = args.get("board").and_then(Value::as_str);
+            let since = args.get("since").and_then(Value::as_i64).unwrap_or(0);
+            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25);
+            let include_done = args
+                .get("include_done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = relay
+                .board_read(Some(grant), board, since, limit, include_done)
+                .await?;
+            Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+
+        "board_post" => {
+            let board = args.get("board").and_then(Value::as_str);
+            let body = args
+                .get("text")
+                .or_else(|| args.get("body"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_params",
+                        "missing required string field 'text' (or 'body')",
+                    )
+                })?;
+            let task_id = args.get("task_id").and_then(Value::as_str);
+            let idempotency_key = args.get("idempotency_key").and_then(Value::as_str);
+            let res = relay
+                .board_post(grant, board, body, task_id, idempotency_key)
+                .await?;
+            Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({})))
+        }
+
+        "board_task" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_params", "missing required field 'action'")
+                })?;
+            let board = args.get("board").and_then(Value::as_str);
+            let title = args.get("title").and_then(Value::as_str);
+            let task_id = args.get("task_id").and_then(Value::as_str);
+            let assignee = args.get("assignee").and_then(Value::as_str);
+            let link = args.get("link").and_then(Value::as_str);
+            let expected_version = args.get("expected_version").and_then(Value::as_i64);
+            let task = relay
+                .board_task(
+                    grant,
+                    board,
+                    action,
+                    title,
+                    task_id,
+                    assignee,
+                    link,
+                    expected_version,
+                )
+                .await?;
+            Ok(serde_json::to_value(task).unwrap_or_else(|_| json!({})))
         }
 
         "ack" | "agent_acknowledge" => {

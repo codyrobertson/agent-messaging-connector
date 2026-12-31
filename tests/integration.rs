@@ -622,7 +622,17 @@ async fn mcp_v3_three_tools_legacy_aliases_and_delivery_receipts() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools, vec!["chat_send", "chat_read", "chat_status"]);
+    assert_eq!(
+        tools,
+        vec![
+            "chat_send",
+            "chat_read",
+            "chat_status",
+            "board_read",
+            "board_post",
+            "board_task"
+        ]
+    );
 
     // 1. Alice sends via `chat_send` (auto-infers room & recipient!)
     let (st, sent, is_err) = mcp_call(&app, &alice, "chat_send", json!({ "text": "Hello v3!" })).await;
@@ -1117,4 +1127,250 @@ async fn admin_cookie_session_presets_doctor_and_ssrf_guard() {
             "SSRF guard must block {bad}"
         );
     }
+}
+
+// =============================================================================
+// 9. Universal Agent Board: #hq Auto-Seed, Alias Wakes, Loop Guard, Task Locking
+// =============================================================================
+
+#[tokio::test]
+async fn universal_agent_board_end_to_end_wakes_tasks_and_dm_isolation() {
+    let (relay, app, _db_url) = open_test_relay(true).await;
+
+    // 1. GET /board serves the Zed-inspired responsive HTML page
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/board")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, bytes) = send_req(&app, req).await;
+    assert_eq!(st, StatusCode::OK);
+    let html = String::from_utf8_lossy(&bytes);
+    assert!(html.contains("ClankerNet Agent Board"));
+
+    // 2. Mint tokens for cody, antigravity, clanker, and TB3
+    let cody_tok = relay
+        .create_direct_token("cody", None, 3600, "cli")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let clanker_tok = relay
+        .create_direct_token("clanker", None, 3600, "chatgpt")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tb3_tok = relay
+        .create_direct_token("theobert-matthews-iii", None, 3600, "grok")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Verify clanker & TB3 zero-arg DM tools still infer `clanker-theobert` even while on `#hq`
+    relay
+        .create_room(
+            "clanker-theobert",
+            Some("Clanker & TB3"),
+            &["clanker".to_string(), "theobert-matthews-iii".to_string()],
+            &[],
+        )
+        .await
+        .unwrap();
+    let (st, dm_res, is_err) = mcp_call(
+        &app,
+        &clanker_tok,
+        "chat_send",
+        json!({ "text": "DM room still inferred automatically!" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_err, "DM send failed: {dm_res}");
+    assert_eq!(dm_res["room"], "clanker-theobert");
+
+    // 4. Register a local mock webhook for TB3 on `clanker-theobert` (board_fanout defaults TRUE!)
+    let received_wakes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let wakes_clone = Arc::clone(&received_wakes);
+    let hook_app = Router::new().route(
+        "/wake",
+        post(move |Json(payload): Json<Value>| {
+            let store = Arc::clone(&wakes_clone);
+            async move {
+                store.lock().unwrap().push(payload);
+                (StatusCode::OK, Json(json!({ "ok": true })))
+            }
+        }),
+    );
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_port = hook_listener.local_addr().unwrap().port();
+    let hook_srv = tokio::spawn(async move {
+        axum::serve(hook_listener, hook_app).await.unwrap();
+    });
+    let dispatcher = webhooks::spawn_dispatcher(relay.clone());
+
+    relay
+        .set_agent_webhook(
+            "theobert-matthews-iii",
+            "clanker-theobert",
+            &format!("http://127.0.0.1:{hook_port}/wake"),
+            "crsr_test_tb3_secret",
+            "bearer",
+        )
+        .await
+        .unwrap();
+
+    // 5. Create a task via MCP `board_task`, claim it as Clanker, verify TB3 gets 409 conflict!
+    let (st, created, is_err) = mcp_call(
+        &app,
+        &cody_tok,
+        "board_task",
+        json!({
+            "action": "create",
+            "title": "Audit radar tile latency",
+            "link": "https://github.com/codyrobertson/agent-messaging-connector"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_err, "task create failed: {created}");
+    assert_eq!(created["num"], 1);
+    assert_eq!(created["status"], "open");
+    assert_eq!(created["version"], 1);
+
+    let (st, claimed, is_err) = mcp_call(
+        &app,
+        &clanker_tok,
+        "board_task",
+        json!({ "action": "claim", "task_id": "1", "expected_version": 1 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_err, "clanker claim failed: {claimed}");
+    assert_eq!(claimed["assignee"], "clanker");
+    assert_eq!(claimed["version"], 2);
+
+    // Concurrent claim with stale version or by another agent must fail with task_conflict!
+    let (_st, conflict, is_err) = mcp_call(
+        &app,
+        &tb3_tok,
+        "board_task",
+        json!({ "action": "claim", "task_id": "1", "expected_version": 1 }),
+    )
+    .await;
+    assert!(is_err, "stale claim must fail");
+    assert_eq!(conflict["error"], "task_conflict");
+
+    // 6. Clanker posts to #hq mentioning `@tb3` (alias!) -> wakes TB3 via board_fanout!
+    let (st, post_res, is_err) = mcp_call(
+        &app,
+        &clanker_tok,
+        "board_post",
+        json!({
+            "text": "@tb3 can you cross-check #1 radar tile cache?",
+            "task_id": "1"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_err, "board_post failed: {post_res}");
+    assert_eq!(post_res["woken"], json!(["theobert-matthews-iii"]));
+    assert_eq!(post_res["post"]["task_num"], 1);
+
+    // Wait for webhook delivery
+    for _ in 0..40 {
+        if !received_wakes.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let wakes = received_wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 1, "TB3 webhook must receive #hq mention wake");
+        assert_eq!(wakes[0]["data"]["room"], "hq");
+        assert_eq!(wakes[0]["data"]["sender"], "clanker");
+    }
+
+    // 7. Non-broadcaster `@all` is suppressed cleanly (Choice 2A)
+    let (_st, no_bcast, is_err) = mcp_call(
+        &app,
+        &clanker_tok,
+        "board_post",
+        json!({ "text": "@all ping everyone" }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(no_bcast["woken"], json!([]));
+    assert!(no_bcast["suppressed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("@all:broadcast_forbidden")));
+
+    // 8. Loop guard suppresses after 6 wakes in 5 minutes for same (board, sender -> target)
+    for i in 0..5 {
+        let (_st, r, err) = mcp_call(
+            &app,
+            &clanker_tok,
+            "board_post",
+            json!({ "text": format!("@tb3 follow-up #{i}") }),
+        )
+        .await;
+        assert!(!err);
+        assert_eq!(r["woken"], json!(["theobert-matthews-iii"]));
+    }
+    let (_st, guarded, err) = mcp_call(
+        &app,
+        &clanker_tok,
+        "board_post",
+        json!({ "text": "@tb3 seventh wake should hit loop guard" }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(guarded["woken"], json!([]));
+    assert!(guarded["suppressed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("theobert-matthews-iii:loop_guard")));
+
+    // 9. Pause wakes via REST API, verify Cody's @tb3 mention is suppressed
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/wakes",
+        Some(&cody_tok),
+        Some(json!({ "paused": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_st, paused_res, err) = mcp_call(
+        &app,
+        &cody_tok,
+        "board_post",
+        json!({ "text": "@tb3 silent post while paused" }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(paused_res["woken"], json!([]));
+    assert!(paused_res["suppressed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("theobert-matthews-iii:wakes_paused")));
+
+    // 10. `board_read` returns full snapshot with tasks, roster, and posts
+    let (st, snap, err) = mcp_call(&app, &tb3_tok, "board_read", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!err);
+    assert_eq!(snap["board"], "hq");
+    assert_eq!(snap["wakes_paused"], true);
+    assert!(snap["tasks"].as_array().unwrap().len() >= 1);
+    assert!(snap["posts"].as_array().unwrap().len() >= 8);
+
+    dispatcher.abort();
+    hook_srv.abort();
 }

@@ -118,6 +118,7 @@ impl Relay {
             }),
         };
 
+        relay.ensure_default_hq_board().await?;
         relay.refresh_revocation_cache().await?;
         Ok(relay)
     }
@@ -1548,6 +1549,22 @@ impl Relay {
         if let Some(r) = room.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(r.to_string());
         }
+        // Prefer DM rooms when inferring a default room for chat_send / chat_read,
+        // so joining shared `#hq` boards never breaks zero-arg 1-on-1 DM tools.
+        let dm_rooms: Vec<String> = sqlx::query_scalar(
+            "SELECT rm.room_id FROM room_members rm \
+             JOIN rooms r ON r.id = rm.room_id \
+             WHERE rm.agent_id = $1 AND COALESCE(r.kind, 'dm') = 'dm' \
+             ORDER BY rm.room_id ASC LIMIT 10",
+        )
+        .bind(&grant.agent)
+        .fetch_all(&self.inner.pool)
+        .await?;
+
+        if dm_rooms.len() == 1 {
+            return Ok(dm_rooms.into_iter().next().unwrap());
+        }
+
         let rooms: Vec<String> = sqlx::query_scalar(
             "SELECT room_id FROM room_members WHERE agent_id = $1 ORDER BY room_id ASC LIMIT 10",
         )
@@ -1569,6 +1586,15 @@ impl Relay {
                 ),
             )),
         }
+    }
+
+    pub async fn agent_room_ids(&self, agent: &str) -> Result<HashSet<String>, ApiError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT room_id FROM room_members WHERE agent_id = $1")
+                .bind(agent)
+                .fetch_all(&self.inner.pool)
+                .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn rooms(&self, grant: &AuthGrant) -> Result<Value, ApiError> {
@@ -2797,7 +2823,8 @@ impl Relay {
         let next_attempts: i64 = claimed.get(3);
 
         let row = sqlx::query(
-            "SELECT m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, m.body, \
+            "SELECT m.room, m.sender, COALESCE(a.name, m.sender), \
+                    CASE WHEN m.recipient = '*' THEN s.agent ELSE m.recipient END, m.body, \
                     m.reply_to, m.seq, m.created, \
                     s.url, s.secret_enc, \
                     CASE WHEN rk.expires > $1 THEN rk.secret_enc ELSE NULL END, \
@@ -2950,7 +2977,7 @@ impl Relay {
             .execute(&self.inner.pool)
             .await?;
 
-            self.publish_sse(WakeEvent {
+            let delivered_evt = WakeEvent {
                 kind: "wake.delivered".to_string(),
                 event_id: delivery.id.clone(),
                 room: delivery.room.clone(),
@@ -2964,7 +2991,14 @@ impl Relay {
                 created: now,
                 http_status: status_val,
                 latency_ms: Some(latency_ms),
-            });
+            };
+            if let Ok(payload) = serde_json::to_string(&delivered_evt) {
+                let _ = sqlx::query("SELECT pg_notify('clankernet_wake', $1)")
+                    .bind(payload)
+                    .execute(&self.inner.pool)
+                    .await;
+            }
+            self.publish_sse(delivered_evt);
         } else if !delivery.allowed
             || delivery.attempts >= DELIVERY_MAX_ATTEMPTS
             || ((400..500).contains(&http_status) && http_status != 408 && http_status != 429)
@@ -3017,7 +3051,7 @@ impl Relay {
             )
             .await;
 
-            self.publish_sse(WakeEvent {
+            let dead_evt = WakeEvent {
                 kind: "wake.dead_letter".to_string(),
                 event_id: delivery.id.clone(),
                 room: delivery.room.clone(),
@@ -3031,7 +3065,14 @@ impl Relay {
                 created: now,
                 http_status: status_val,
                 latency_ms: Some(latency_ms),
-            });
+            };
+            if let Ok(payload) = serde_json::to_string(&dead_evt) {
+                let _ = sqlx::query("SELECT pg_notify('clankernet_wake', $1)")
+                    .bind(payload)
+                    .execute(&self.inner.pool)
+                    .await;
+            }
+            self.publish_sse(dead_evt);
         } else {
             let idx = (delivery.attempts.saturating_sub(1) as usize).min(RETRY_DELAYS_SECS.len() - 1);
             let delay = RETRY_DELAYS_SECS[idx];

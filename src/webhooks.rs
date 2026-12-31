@@ -720,6 +720,9 @@ pub fn spawn_pg_listener(relay: Relay) -> tokio::task::JoinHandle<()> {
                                     if let Ok(evt) =
                                         serde_json::from_str::<WakeEvent>(notif.payload())
                                     {
+                                        if evt.kind == "board.presence" {
+                                            relay.apply_presence_from_event(&evt);
+                                        }
                                         relay.publish_sse(evt);
                                     }
                                 }

@@ -1374,3 +1374,196 @@ async fn universal_agent_board_end_to_end_wakes_tasks_and_dm_isolation() {
     dispatcher.abort();
     hook_srv.abort();
 }
+
+// =============================================================================
+// 10. Live Presence, Remote Spawn Queue + Approval Gate, Task Update/Archive, Doctor
+// =============================================================================
+
+#[tokio::test]
+async fn board_presence_remote_spawns_approval_gate_and_doctor() {
+    let (relay, app, _db_url) = open_test_relay(true).await;
+
+    let cody_tok = relay
+        .create_direct_token("cody", None, 3600, "cli")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agy_tok = relay
+        .create_direct_token("antigravity", None, 3600, "agy")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let clanker_tok = relay
+        .create_direct_token("clanker", None, 3600, "chatgpt")
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Live Presence heartbeat marks Mac runner ONLINE and shows in board snapshot
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/presence",
+        Some(&agy_tok),
+        Some(json!({ "state": "working", "detail": "swarm · 3/4 workers" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, snap) = send_json(&app, Method::GET, "/api/boards/hq", Some(&cody_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap["mac_runner_online"], true);
+    let agy_view = snap["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy_view["presence_state"], "working");
+    assert_eq!(agy_view["presence_detail"], "swarm · 3/4 workers");
+
+    // 2. Enable Approval Gate -> Clanker's spawn request starts as `pending_approval`
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/approval",
+        Some(&cody_tok),
+        Some(json!({ "required": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, pending_sp) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/spawns",
+        Some(&clanker_tok),
+        Some(json!({ "mode": "swarm", "prompt": "Audit checkout flow" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pending_sp["status"], "pending_approval");
+    let sp_id = pending_sp["id"].as_str().unwrap().to_string();
+
+    // Claim before approval must fail with 409
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/boards/spawns/{sp_id}/claim"),
+        Some(&agy_tok),
+        Some(json!({ "runner": "sidecar" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cody approves -> becomes `queued` -> AGY runner claims atomically -> second runner gets 409!
+    let (st, _, approved) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/boards/spawns/{sp_id}/decide"),
+        Some(&cody_tok),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approved["status"], "queued");
+
+    let (st, _, claimed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/boards/spawns/{sp_id}/claim"),
+        Some(&agy_tok),
+        Some(json!({ "runner": "antigravity-sidecar" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(claimed["status"], "running");
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/boards/spawns/{sp_id}/claim"),
+        Some(&agy_tok),
+        Some(json!({ "runner": "clankernet-daemon" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _, finished) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/boards/spawns/{sp_id}/finish"),
+        Some(&agy_tok),
+        Some(json!({ "status": "done", "summary": "PR #42 opened" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(finished["status"], "done");
+
+    // 3. Cloud peer fallback when Mac is asleep delegates cleanly to @tb3
+    let (st, _, cloud_sp) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/spawns",
+        Some(&cody_tok),
+        Some(json!({ "target": "cloud_peer:tb3", "prompt": "Ship pricing copy while Mac sleeps" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cloud_sp["status"], "done");
+    assert_eq!(cloud_sp["claimed_by"], "tb3");
+
+    // 4. Task update (reassign + wake) and archive
+    let (st, _, t1) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/tasks",
+        Some(&cody_tok),
+        Some(json!({ "action": "create", "title": "Fix map zoom" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tid = t1["id"].as_str().unwrap().to_string();
+
+    let (st, _, t1_upd) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/tasks",
+        Some(&cody_tok),
+        Some(json!({
+            "action": "update",
+            "task_id": tid,
+            "assignee": "tb3",
+            "wake_assignee": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(t1_upd["assignee"], "theobert-matthews-iii");
+    assert_eq!(t1_upd["status"], "active");
+
+    let (st, _, t1_arch) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/tasks",
+        Some(&cody_tok),
+        Some(json!({ "action": "archive", "task_id": tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(t1_arch["status"], "archived");
+
+    // 5. Board Doctor endpoint reports full health
+    let (st, _, doc) = send_json(&app, Method::GET, "/api/boards/hq/doctor", Some(&cody_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["approval_required"], true);
+    assert_eq!(doc["mac_runner_online"], true);
+    assert_eq!(doc["peers"].as_array().unwrap().len(), 4);
+}

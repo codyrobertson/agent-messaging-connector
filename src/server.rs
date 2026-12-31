@@ -91,7 +91,14 @@ pub fn build_router(relay: Relay) -> Router {
         .route("/api/boards/{id}/posts", post(api_board_post))
         .route("/api/boards/{id}/tasks", post(api_board_task))
         .route("/api/boards/{id}/wakes", post(api_board_wakes))
+        .route("/api/boards/{id}/approval", post(api_board_approval))
         .route("/api/boards/{id}/goal", post(api_board_goal))
+        .route("/api/boards/{id}/presence", post(api_board_presence))
+        .route("/api/boards/{id}/spawns", post(api_board_request_spawn))
+        .route("/api/boards/{id}/doctor", get(api_board_doctor))
+        .route("/api/boards/spawns/{id}/decide", post(api_board_decide_spawn))
+        .route("/api/boards/spawns/{id}/claim", post(api_board_claim_spawn))
+        .route("/api/boards/spawns/{id}/finish", post(api_board_finish_spawn))
         .route("/api/boards/dead-letters/{id}/replay", post(api_board_replay_dead_letter))
         .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_get).delete(mcp::mcp_delete))
         .route(
@@ -323,7 +330,13 @@ async fn events_sse(
             let is_direct_dm = evt.kind == "message.created" && &evt.recipient == agent;
             let is_board_event = matches!(
                 evt.kind.as_str(),
-                "board.post" | "board.task" | "board.updated" | "wake.delivered" | "wake.dead_letter"
+                "board.post"
+                    | "board.task"
+                    | "board.updated"
+                    | "board.presence"
+                    | "board.spawn"
+                    | "wake.delivered"
+                    | "wake.dead_letter"
             ) && member_rooms.contains(&evt.room);
             if !is_direct_dm && !is_board_event {
                 return None;
@@ -990,6 +1003,8 @@ struct BoardTaskReq {
     link: Option<String>,
     #[serde(default)]
     expected_version: Option<i64>,
+    #[serde(default)]
+    wake_assignee: bool,
 }
 
 async fn api_board_task(
@@ -1011,6 +1026,16 @@ async fn api_board_task(
             req.expected_version,
         )
         .await?;
+    if req.wake_assignee {
+        if let Some(ref owner) = task.assignee {
+            if owner != &grant.agent {
+                let note = format!("@{owner} assigned task #{}: {}", task.num, task.title);
+                let _ = relay
+                    .board_post(&grant, Some(&board_id), &note, Some(&task.id), None)
+                    .await;
+            }
+        }
+    }
     Ok(Json(serde_json::to_value(task).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1069,4 +1094,171 @@ async fn api_board_replay_dead_letter(
         ));
     }
     Ok(Json(relay.replay_dead_letter(&delivery_id).await?))
+}
+
+#[derive(Deserialize)]
+struct BoardApprovalReq {
+    required: bool,
+}
+
+async fn api_board_approval(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardApprovalReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, is_admin) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    if !is_admin && grant.agent != "cody" {
+        return Err(ApiError::forbidden(
+            "forbidden",
+            "only operator @cody can toggle spawn approval gate",
+        ));
+    }
+    Ok(Json(
+        relay
+            .set_board_approval_required(&board_id, req.required)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct BoardPresenceReq {
+    #[serde(default = "default_presence_state")]
+    state: String,
+    #[serde(default)]
+    detail: String,
+}
+
+fn default_presence_state() -> String {
+    "online".to_string()
+}
+
+async fn api_board_presence(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardPresenceReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:read")).await?;
+    let p = relay
+        .set_board_presence(&grant, &board_id, &req.state, &req.detail)
+        .await?;
+    Ok(Json(serde_json::to_value(p).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct RequestSpawnReq {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+async fn api_board_request_spawn(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<RequestSpawnReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let sp = relay
+        .request_board_spawn(
+            &grant,
+            &board_id,
+            req.target.as_deref(),
+            req.mode.as_deref(),
+            req.model.as_deref(),
+            req.repo.as_deref(),
+            req.prompt.as_deref(),
+            req.task_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(sp).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct DecideSpawnReq {
+    approve: bool,
+}
+
+async fn api_board_decide_spawn(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(spawn_id): AxumPath<String>,
+    Json(req): Json<DecideSpawnReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let sp = relay
+        .decide_board_spawn(&grant, &spawn_id, req.approve)
+        .await?;
+    Ok(Json(serde_json::to_value(sp).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct ClaimSpawnReq {
+    #[serde(default)]
+    runner: String,
+}
+
+async fn api_board_claim_spawn(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(spawn_id): AxumPath<String>,
+    Json(req): Json<ClaimSpawnReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let sp = relay
+        .claim_board_spawn(&grant, &spawn_id, &req.runner)
+        .await?;
+    Ok(Json(serde_json::to_value(sp).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize)]
+struct FinishSpawnReq {
+    #[serde(default = "default_finish_status")]
+    status: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+fn default_finish_status() -> String {
+    "done".to_string()
+}
+
+async fn api_board_finish_spawn(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(spawn_id): AxumPath<String>,
+    Json(req): Json<FinishSpawnReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    let sp = relay
+        .finish_board_spawn(
+            &grant,
+            &spawn_id,
+            &req.status,
+            req.summary.as_deref(),
+            req.conversation_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(sp).unwrap_or_else(|_| json!({}))))
+}
+
+async fn api_board_doctor(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = resolve_board_auth(&relay, &headers, Some("messages:read")).await?;
+    Ok(Json(relay.board_doctor(&board_id).await?))
 }

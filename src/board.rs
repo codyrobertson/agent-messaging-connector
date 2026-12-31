@@ -6,8 +6,8 @@ use sqlx::Row;
 use crate::crypto::{canonical_json, fresh_token, now_secs, sha256_hex, validate_id};
 use crate::relay::Relay;
 use crate::types::{
-    ApiError, AuthGrant, BoardAgentView, BoardPost, BoardPostResult, BoardSnapshot, BoardSummary,
-    BoardTask, BoardWakeBadge, WakeEvent, SCOPES,
+    AgentPresence, ApiError, AuthGrant, BoardAgentView, BoardPost, BoardPostResult, BoardSnapshot,
+    BoardSpawn, BoardSummary, BoardTask, BoardWakeBadge, WakeEvent, SCOPES,
 };
 
 const MAX_BOARD_POST_BYTES: usize = 16 * 1024;
@@ -311,7 +311,7 @@ impl Relay {
             .unwrap_or("hq");
 
         let room_row = sqlx::query(
-            "SELECT name, COALESCE(goal, ''), wakes_paused, kind FROM rooms WHERE id = $1",
+            "SELECT name, COALESCE(goal, ''), wakes_paused, COALESCE(approval_required, FALSE), kind FROM rooms WHERE id = $1",
         )
         .bind(board)
         .fetch_optional(self.pool())
@@ -325,6 +325,7 @@ impl Relay {
         let board_name: String = room_row.get(0);
         let goal: String = room_row.get(1);
         let wakes_paused: bool = room_row.get(2);
+        let approval_required: bool = room_row.get(3);
 
         if let Some(g) = grant {
             if !g.scopes.iter().any(|s| s == "messages:read") {
@@ -356,13 +357,13 @@ impl Relay {
         let now = now_secs();
         let capped_limit = if limit <= 0 { 25 } else { limit.min(100) };
 
-        // 1. Tasks (active + open + last 5 done, or all done if include_done)
+        // 1. Tasks (active + open + last 5 done, excluding archived)
         let task_rows = sqlx::query(
             "SELECT t.id, t.board_id, t.board_num, t.title, t.status, t.assignee, \
                     a.name, a.harness, t.link, t.version, t.created_by, t.created_at, t.updated_at \
              FROM board_tasks t \
              LEFT JOIN agents a ON a.id = t.assignee \
-             WHERE t.board_id = $1 \
+             WHERE t.board_id = $1 AND t.status != 'archived' \
              ORDER BY CASE t.status WHEN 'active' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, \
                       t.updated_at DESC, t.board_num ASC",
         )
@@ -426,6 +427,14 @@ impl Relay {
         .fetch_all(self.pool())
         .await?;
 
+        let presence_map = self.board_presence_map(board);
+        let mac_runner_online = presence_map
+            .get("antigravity")
+            .is_some_and(|p| p.expires_at > now);
+        let remote_runner_configured = std::env::var("CLANKER_REMOTE_SPAWN_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
         let mut agents = Vec::with_capacity(member_rows.len());
         for r in member_rows {
             let aid: String = r.get(0);
@@ -459,6 +468,19 @@ impl Relay {
                 .get(&aid)
                 .map(|(n, t)| (Some(*n), Some(t.clone())))
                 .unwrap_or((None, None));
+            let (presence_state, presence_detail) = presence_map
+                .get(&aid)
+                .map(|p| {
+                    (
+                        Some(p.state.clone()),
+                        if p.detail.is_empty() {
+                            None
+                        } else {
+                            Some(p.detail.clone())
+                        },
+                    )
+                })
+                .unwrap_or((None, None));
 
             agents.push(BoardAgentView {
                 id: aid,
@@ -473,6 +495,8 @@ impl Relay {
                 last_seen_at,
                 active_task_num,
                 active_task_title,
+                presence_state,
+                presence_detail,
             });
         }
 
@@ -568,14 +592,34 @@ impl Relay {
 
         let next_seq = posts.last().map(|p| p.seq).unwrap_or(since_seq);
 
+        // 4. Recent/active remote spawn requests (pending_approval, queued, running, plus latest few done/failed)
+        let spawn_rows = sqlx::query(
+            "SELECT id, board_id, requested_by, COALESCE(target, 'auto'), mode, model, repo, \
+                    prompt, task_id, task_num, status, approved_by, claimed_by, conversation_id, \
+                    result_summary, created_at, updated_at \
+             FROM board_spawns \
+             WHERE board_id = $1 AND status != 'dismissed' \
+             ORDER BY CASE status WHEN 'pending_approval' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END, \
+                      created_at DESC \
+             LIMIT 10",
+        )
+        .bind(board)
+        .fetch_all(self.pool())
+        .await?;
+        let spawns: Vec<BoardSpawn> = spawn_rows.into_iter().map(row_to_spawn).collect();
+
         Ok(BoardSnapshot {
             board: board.to_string(),
             name: board_name,
             goal,
             wakes_paused,
+            approval_required,
+            mac_runner_online,
+            remote_runner_configured,
             agents,
             tasks,
             posts,
+            spawns,
             next_seq,
             has_more,
         })
@@ -1143,10 +1187,76 @@ impl Relay {
                 .await?;
                 tid
             }
+            "update" => {
+                let (tid, cur_ver, _) = resolve_task_tx(&mut tx, board, task_ref).await?;
+                if let Some(ev) = expected_version {
+                    if ev != cur_ver {
+                        return Err(ApiError::conflict(
+                            "task_conflict",
+                            format!("task version mismatch (expected {ev}, current {cur_ver})"),
+                        ));
+                    }
+                }
+                let new_title: Option<String> = title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(MAX_TASK_TITLE_CHARS).collect());
+                let clear_assignee = assignee.is_some_and(|a| a.trim().eq_ignore_ascii_case("none") || a.trim() == "-");
+                if clear_assignee {
+                    sqlx::query(
+                        "UPDATE board_tasks \
+                         SET title = COALESCE($1, title), assignee = NULL, status = CASE WHEN status = 'active' THEN 'open' ELSE status END, \
+                             link = COALESCE($2, link), version = version + 1, updated_at = $3 \
+                         WHERE id = $4",
+                    )
+                    .bind(&new_title)
+                    .bind(&clean_link)
+                    .bind(now)
+                    .bind(&tid)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE board_tasks \
+                         SET title = COALESCE($1, title), \
+                             assignee = COALESCE($2, assignee), \
+                             status = CASE WHEN $2 IS NOT NULL AND status = 'open' THEN 'active' ELSE status END, \
+                             link = COALESCE($3, link), version = version + 1, updated_at = $4 \
+                         WHERE id = $5",
+                    )
+                    .bind(&new_title)
+                    .bind(&resolved_assignee)
+                    .bind(&clean_link)
+                    .bind(now)
+                    .bind(&tid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tid
+            }
+            "archive" => {
+                let (tid, cur_ver, _) = resolve_task_tx(&mut tx, board, task_ref).await?;
+                if let Some(ev) = expected_version {
+                    if ev != cur_ver {
+                        return Err(ApiError::conflict(
+                            "task_conflict",
+                            format!("task version mismatch (expected {ev}, current {cur_ver})"),
+                        ));
+                    }
+                }
+                sqlx::query(
+                    "UPDATE board_tasks SET status = 'archived', version = version + 1, updated_at = $1 WHERE id = $2",
+                )
+                .bind(now)
+                .bind(&tid)
+                .execute(&mut *tx)
+                .await?;
+                tid
+            }
             other => {
                 return Err(ApiError::bad_request(
                     "invalid_action",
-                    format!("unsupported task action '{other}'; use create, claim, done, or reopen"),
+                    format!("unsupported task action '{other}'; use create, claim, done, reopen, update, or archive"),
                 ));
             }
         };
@@ -1207,6 +1317,535 @@ impl Relay {
 
         self.publish_sse(task_evt);
         Ok(task)
+    }
+
+    /// Ephemeral live agent presence heartbeat (zero Postgres writes; 90s TTL synced via PG NOTIFY + SSE).
+    pub async fn set_board_presence(
+        &self,
+        grant: &AuthGrant,
+        board_id: &str,
+        state: &str,
+        detail: &str,
+    ) -> Result<AgentPresence, ApiError> {
+        let board = board_id.trim();
+        let norm_state = match state.trim().to_ascii_lowercase().as_str() {
+            "working" | "online" | "blocked" | "idle" => state.trim().to_ascii_lowercase(),
+            _ => "online".to_string(),
+        };
+        let clean_detail: String = detail
+            .trim()
+            .replace('|', "/")
+            .chars()
+            .take(140)
+            .collect();
+        let now = now_secs();
+        let p = AgentPresence {
+            board_id: board.to_string(),
+            agent: grant.agent.clone(),
+            state: norm_state.clone(),
+            detail: clean_detail.clone(),
+            updated_at: now,
+            expires_at: now + 90.0,
+        };
+        self.upsert_local_presence(p.clone());
+        let body = format!("{norm_state}|{clean_detail}");
+        self.emit_board_event("board.presence", board, &grant.agent, &grant.agent_name, Some(body))
+            .await;
+        Ok(p)
+    }
+
+    pub async fn set_board_approval_required(
+        &self,
+        board_id: &str,
+        required: bool,
+    ) -> Result<Value, ApiError> {
+        let res = sqlx::query(
+            "UPDATE rooms SET approval_required = $1 WHERE id = $2 AND kind = 'board'",
+        )
+        .bind(required)
+        .bind(board_id)
+        .execute(self.pool())
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::not_found(
+                "board_not_found",
+                format!("board '{board_id}' not found"),
+            ));
+        }
+        self.emit_board_event("board.updated", board_id, "cody", "Cody", None)
+            .await;
+        Ok(json!({ "ok": true, "board": board_id, "approval_required": required }))
+    }
+
+    /// Creates a remote spawn request (works from phone/browser `/board`, CLI, or another agent).
+    /// Supports `target`: `auto` | `local_mac` | `agy_remote` | `remote_cloud` | `cloud_peer:<agent>`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_board_spawn(
+        &self,
+        grant: &AuthGrant,
+        board_id: &str,
+        target: Option<&str>,
+        mode: Option<&str>,
+        model: Option<&str>,
+        repo: Option<&str>,
+        prompt: Option<&str>,
+        task_ref: Option<&str>,
+    ) -> Result<BoardSpawn, ApiError> {
+        if !grant.scopes.iter().any(|s| s == "messages:send") {
+            return Err(ApiError::forbidden(
+                "insufficient_scope",
+                "token lacks required scope 'messages:send'",
+            ));
+        }
+        let board = board_id.trim();
+        let now = now_secs();
+        let approval_required: bool = sqlx::query_scalar(
+            "SELECT COALESCE(approval_required, FALSE) FROM rooms WHERE id = $1 AND kind = 'board'",
+        )
+        .bind(board)
+        .fetch_optional(self.pool())
+        .await?
+        .ok_or_else(|| ApiError::not_found("board_not_found", format!("board '{board}' not found")))?;
+
+        let norm_target = match target.map(str::trim).unwrap_or("auto") {
+            "local_mac" | "agy_remote" | "remote_cloud" | "auto" => {
+                target.map(str::trim).unwrap_or("auto").to_string()
+            }
+            other if other.starts_with("cloud_peer:") => other.to_string(),
+            _ => "auto".to_string(),
+        };
+        let norm_mode = match mode.map(str::trim).unwrap_or("swarm") {
+            "swarm" | "agy_app" | "agy_cli" | "agy_remote" => {
+                mode.map(str::trim).unwrap_or("swarm").to_string()
+            }
+            _ => "swarm".to_string(),
+        };
+        let norm_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gemini-helium-high")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let clean_repo = repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(260).collect::<String>());
+        let clean_prompt: String = prompt.unwrap_or("").trim().chars().take(4000).collect();
+
+        // Resolve optional task_ref
+        let (task_id, task_num, task_title) = if let Some(tr) = task_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            let row = if let Ok(num) = tr.trim_start_matches('#').parse::<i32>() {
+                sqlx::query("SELECT id, board_num, title FROM board_tasks WHERE board_id = $1 AND board_num = $2")
+                    .bind(board)
+                    .bind(num)
+                    .fetch_optional(self.pool())
+                    .await?
+            } else {
+                sqlx::query("SELECT id, board_num, title FROM board_tasks WHERE board_id = $1 AND id = $2")
+                    .bind(board)
+                    .bind(tr)
+                    .fetch_optional(self.pool())
+                    .await?
+            };
+            match row {
+                Some(r) => (
+                    Some(r.get::<String, _>(0)),
+                    Some(r.get::<i32, _>(1)),
+                    Some(r.get::<String, _>(2)),
+                ),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        if clean_prompt.is_empty() && task_id.is_none() {
+            return Err(ApiError::bad_request(
+                "missing_prompt",
+                "provide a prompt or task_id when requesting a spawn",
+            ));
+        }
+
+        // Fast cloud-peer delegation fallback when Mac is asleep!
+        if let Some(peer) = norm_target.strip_prefix("cloud_peer:") {
+            let handle = peer.trim().trim_start_matches('@');
+            let body = match (task_num, task_title.as_deref(), clean_prompt.is_empty()) {
+                (Some(n), Some(t), true) => {
+                    format!("@{handle} (remote cloud handoff while Mac is asleep) please pick up task #{n}: {t}")
+                }
+                (Some(n), Some(t), false) => {
+                    format!("@{handle} (remote cloud handoff) task #{n} ({t}): {clean_prompt}")
+                }
+                _ => format!("@{handle} (remote cloud handoff): {clean_prompt}"),
+            };
+            let _ = self
+                .board_post(grant, Some(board), &body, task_id.as_deref(), None)
+                .await?;
+            let id = format!("spn_{}", fresh_token().chars().take(12).collect::<String>());
+            sqlx::query(
+                "INSERT INTO board_spawns(id, board_id, requested_by, target, mode, model, repo, prompt, task_id, task_num, status, approved_by, claimed_by, result_summary, created_at, updated_at) \
+                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'done', $3, $11, $12, $13, $13)",
+            )
+            .bind(&id)
+            .bind(board)
+            .bind(&grant.agent)
+            .bind(&norm_target)
+            .bind(&norm_mode)
+            .bind(&norm_model)
+            .bind(&clean_repo)
+            .bind(&clean_prompt)
+            .bind(&task_id)
+            .bind(task_num)
+            .bind(handle)
+            .bind(format!("Delegated to cloud peer @{handle}"))
+            .bind(now)
+            .execute(self.pool())
+            .await?;
+
+            let spawn = self.get_board_spawn(&id).await?;
+            self.emit_board_event("board.spawn", board, &grant.agent, &grant.agent_name, Some(id))
+                .await;
+            return Ok(spawn);
+        }
+
+        let needs_approval = approval_required && grant.agent != "cody";
+        let initial_status = if needs_approval {
+            "pending_approval"
+        } else {
+            "queued"
+        };
+        let approved_by = if needs_approval {
+            None
+        } else {
+            Some(grant.agent.clone())
+        };
+
+        let id = format!("spn_{}", fresh_token().chars().take(12).collect::<String>());
+        sqlx::query(
+            "INSERT INTO board_spawns(id, board_id, requested_by, target, mode, model, repo, prompt, task_id, task_num, status, approved_by, created_at, updated_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+        )
+        .bind(&id)
+        .bind(board)
+        .bind(&grant.agent)
+        .bind(&norm_target)
+        .bind(&norm_mode)
+        .bind(&norm_model)
+        .bind(&clean_repo)
+        .bind(&clean_prompt)
+        .bind(&task_id)
+        .bind(task_num)
+        .bind(initial_status)
+        .bind(&approved_by)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+
+        let mut spawn = self.get_board_spawn(&id).await?;
+
+        // If queued and (target == remote_cloud OR Mac runner is asleep) AND a cloud spawn webhook is configured, dispatch now!
+        let mac_online = self
+            .board_presence_map(board)
+            .get("antigravity")
+            .is_some_and(|p| p.expires_at > now);
+        if initial_status == "queued"
+            && (norm_target == "remote_cloud" || (norm_target == "auto" && !mac_online))
+        {
+            if let Ok(remote_url) = std::env::var("CLANKER_REMOTE_SPAWN_URL") {
+                let rurl = remote_url.trim();
+                if !rurl.is_empty() {
+                    if let Err(err) = self.dispatch_remote_cloud_spawn(&spawn, rurl).await {
+                        tracing::warn!(spawn_id = %spawn.id, error = %err, "remote cloud spawn dispatch failed; leaving queued for Mac wake");
+                    } else {
+                        spawn = self.get_board_spawn(&id).await?;
+                    }
+                }
+            }
+        }
+
+        self.emit_board_event("board.spawn", board, &grant.agent, &grant.agent_name, Some(id))
+            .await;
+        Ok(spawn)
+    }
+
+    async fn dispatch_remote_cloud_spawn(
+        &self,
+        spawn: &BoardSpawn,
+        remote_url: &str,
+    ) -> Result<(), ApiError> {
+        crate::webhooks::validate_egress_url(remote_url, self.development()).await?;
+        let payload = json!({
+            "event": "clankernet.board.spawn",
+            "spawn": spawn,
+            "relay_url": self.public_url(),
+        });
+        let mut req = self.egress_client().post(remote_url).json(&payload);
+        if let Ok(secret) = std::env::var("CLANKER_REMOTE_SPAWN_SECRET") {
+            let s = secret.trim();
+            if !s.is_empty() {
+                let body_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                let sig = crate::crypto::hmac_sha256_signature(s, &body_bytes)?;
+                req = req
+                    .header("Authorization", format!("Bearer {s}"))
+                    .header("X-ClankerNet-Signature-256", sig);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::internal(format!("remote spawn POST failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(ApiError::internal(format!(
+                "remote spawn endpoint returned HTTP {}",
+                resp.status()
+            )));
+        }
+        sqlx::query(
+            "UPDATE board_spawns SET status = 'running', claimed_by = 'remote-cloud', updated_at = $1 WHERE id = $2",
+        )
+        .bind(now_secs())
+        .bind(&spawn.id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decide_board_spawn(
+        &self,
+        grant: &AuthGrant,
+        spawn_id: &str,
+        approve: bool,
+    ) -> Result<BoardSpawn, ApiError> {
+        if grant.agent != "cody" {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "only operator @cody can approve or dismiss pending spawns",
+            ));
+        }
+        let now = now_secs();
+        let next_status = if approve { "queued" } else { "dismissed" };
+        let res = sqlx::query(
+            "UPDATE board_spawns SET status = $1, approved_by = $2, updated_at = $3 \
+             WHERE id = $4 AND status IN ('pending_approval', 'queued')",
+        )
+        .bind(next_status)
+        .bind(&grant.agent)
+        .bind(now)
+        .bind(spawn_id)
+        .execute(self.pool())
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::conflict(
+                "spawn_conflict",
+                "spawn request is not pending approval",
+            ));
+        }
+        let spawn = self.get_board_spawn(spawn_id).await?;
+        self.emit_board_event(
+            "board.spawn",
+            &spawn.board_id,
+            &grant.agent,
+            &grant.agent_name,
+            Some(spawn.id.clone()),
+        )
+        .await;
+        Ok(spawn)
+    }
+
+    /// Atomically claims a queued spawn request so multiple local runners (sidecar + launchd daemon)
+    /// NEVER double-execute the same spawn!
+    pub async fn claim_board_spawn(
+        &self,
+        grant: &AuthGrant,
+        spawn_id: &str,
+        runner: &str,
+    ) -> Result<BoardSpawn, ApiError> {
+        if grant.agent != "cody" && grant.agent != "antigravity" {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "only operator or Antigravity runners can claim board spawns",
+            ));
+        }
+        let clean_runner: String = runner.trim().chars().take(80).collect();
+        let res = sqlx::query(
+            "UPDATE board_spawns SET status = 'running', claimed_by = $1, updated_at = $2 \
+             WHERE id = $3 AND status = 'queued'",
+        )
+        .bind(if clean_runner.is_empty() {
+            "antigravity"
+        } else {
+            &clean_runner
+        })
+        .bind(now_secs())
+        .bind(spawn_id)
+        .execute(self.pool())
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::conflict(
+                "spawn_already_claimed",
+                "spawn was already claimed or is not queued",
+            ));
+        }
+        let spawn = self.get_board_spawn(spawn_id).await?;
+        self.emit_board_event(
+            "board.spawn",
+            &spawn.board_id,
+            &grant.agent,
+            &grant.agent_name,
+            Some(spawn.id.clone()),
+        )
+        .await;
+        Ok(spawn)
+    }
+
+    pub async fn finish_board_spawn(
+        &self,
+        grant: &AuthGrant,
+        spawn_id: &str,
+        status: &str,
+        summary: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Result<BoardSpawn, ApiError> {
+        if grant.agent != "cody" && grant.agent != "antigravity" {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "only operator or Antigravity runners can finish board spawns",
+            ));
+        }
+        let norm_status = match status.trim().to_ascii_lowercase().as_str() {
+            "done" | "failed" | "dismissed" => status.trim().to_ascii_lowercase(),
+            _ => "done".to_string(),
+        };
+        let clean_sum = summary.map(|s| s.trim().chars().take(400).collect::<String>());
+        let clean_conv = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>());
+        let res = sqlx::query(
+            "UPDATE board_spawns \
+             SET status = $1, result_summary = COALESCE($2, result_summary), \
+                 conversation_id = COALESCE($3, conversation_id), updated_at = $4 \
+             WHERE id = $5",
+        )
+        .bind(&norm_status)
+        .bind(&clean_sum)
+        .bind(&clean_conv)
+        .bind(now_secs())
+        .bind(spawn_id)
+        .execute(self.pool())
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::not_found("spawn_not_found", "spawn not found"));
+        }
+        let spawn = self.get_board_spawn(spawn_id).await?;
+        self.emit_board_event(
+            "board.spawn",
+            &spawn.board_id,
+            &grant.agent,
+            &grant.agent_name,
+            Some(spawn.id.clone()),
+        )
+        .await;
+        Ok(spawn)
+    }
+
+    async fn get_board_spawn(&self, spawn_id: &str) -> Result<BoardSpawn, ApiError> {
+        let row = sqlx::query(
+            "SELECT id, board_id, requested_by, COALESCE(target, 'auto'), mode, model, repo, \
+                    prompt, task_id, task_num, status, approved_by, claimed_by, conversation_id, \
+                    result_summary, created_at, updated_at \
+             FROM board_spawns WHERE id = $1",
+        )
+        .bind(spawn_id)
+        .fetch_optional(self.pool())
+        .await?
+        .ok_or_else(|| ApiError::not_found("spawn_not_found", format!("spawn '{spawn_id}' not found")))?;
+        Ok(row_to_spawn(row))
+    }
+
+    /// End-to-end health diagnostic for a Universal Agent Board (wake scopes, read-back recency,
+    /// dead letters, Mac runner presence, remote cloud runner config, and active spawns).
+    pub async fn board_doctor(&self, board_id: &str) -> Result<Value, ApiError> {
+        let started = std::time::Instant::now();
+        self.health_check().await?;
+        let pg_rtt_ms = started.elapsed().as_millis() as i64;
+        let snap = self.board_read(None, Some(board_id), 0, 5, false).await?;
+        let now = now_secs();
+
+        let mut peers = Vec::new();
+        for a in &snap.agents {
+            let sub_rows = sqlx::query(
+                "SELECT s.room, s.format, s.board_fanout, s.verified_at, s.expires \
+                 FROM subscriptions s JOIN grants g ON g.id = s.grant_id \
+                 WHERE s.agent = $1 AND g.revoked = FALSE AND s.expires > $2",
+            )
+            .bind(&a.id)
+            .bind(now)
+            .fetch_all(self.pool())
+            .await?;
+
+            let mut direct_board_sub = false;
+            let mut fanout_only = false;
+            let mut sub_rooms = Vec::new();
+            for sr in sub_rows {
+                let rm: String = sr.get(0);
+                let fanout: bool = sr.get(2);
+                sub_rooms.push(rm.clone());
+                if rm == board_id || rm == "*" {
+                    direct_board_sub = true;
+                } else if fanout {
+                    fanout_only = true;
+                }
+            }
+
+            let note = if a.harness == "chatgpt" && !direct_board_sub && fanout_only {
+                "Fan-out webhook delivers HTTP 200, but ChatGPT may filter events unless subscribed directly to room='hq'"
+            } else if a.harness == "antigravity" && !snap.mac_runner_online {
+                "Mac runner offline/asleep (install `clankernet daemon install` or set CLANKER_REMOTE_SPAWN_URL)"
+            } else if a.has_wake || a.harness == "human" || (a.harness == "antigravity" && snap.mac_runner_online) {
+                "ok"
+            } else {
+                "no active wake subscription"
+            };
+
+            peers.push(json!({
+                "agent": a.id,
+                "name": a.name,
+                "harness": a.harness,
+                "has_wake": a.has_wake,
+                "direct_board_sub": direct_board_sub,
+                "sub_rooms": sub_rooms,
+                "last_status": a.last_status,
+                "last_latency_ms": a.last_latency_ms,
+                "last_seen_at": a.last_seen_at,
+                "presence_state": a.presence_state,
+                "presence_detail": a.presence_detail,
+                "note": note,
+            }));
+        }
+
+        let dead_letters: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.message \
+             WHERE m.room = $1 AND d.state = 'dead_letter'",
+        )
+        .bind(board_id)
+        .fetch_one(self.pool())
+        .await?;
+
+        Ok(json!({
+            "ok": true,
+            "board": board_id,
+            "postgres_rtt_ms": pg_rtt_ms,
+            "wakes_paused": snap.wakes_paused,
+            "approval_required": snap.approval_required,
+            "mac_runner_online": snap.mac_runner_online,
+            "remote_runner_configured": snap.remote_runner_configured,
+            "dead_letters": dead_letters,
+            "pending_spawns": snap.spawns.iter().filter(|s| s.status == "pending_approval" || s.status == "queued").count(),
+            "running_spawns": snap.spawns.iter().filter(|s| s.status == "running").count(),
+            "peers": peers,
+        }))
     }
 
     async fn emit_board_event(
@@ -1335,6 +1974,28 @@ fn extract_mentions(text: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+fn row_to_spawn(r: sqlx::postgres::PgRow) -> BoardSpawn {
+    BoardSpawn {
+        id: r.get(0),
+        board_id: r.get(1),
+        requested_by: r.get(2),
+        target: r.get(3),
+        mode: r.get(4),
+        model: r.get(5),
+        repo: r.get(6),
+        prompt: r.get(7),
+        task_id: r.get(8),
+        task_num: r.get(9),
+        status: r.get(10),
+        approved_by: r.get(11),
+        claimed_by: r.get(12),
+        conversation_id: r.get(13),
+        result_summary: r.get(14),
+        created_at: r.get(15),
+        updated_at: r.get(16),
+    }
 }
 
 fn json_to_strings(val: &Value) -> Vec<String> {

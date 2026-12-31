@@ -489,6 +489,102 @@ button, input, textarea, select {{
   line-height: 1.5;
   color: var(--text);
 }}
+.post-body code {{
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+}}
+.post-body pre {{
+  margin: 6px 0;
+  padding: 8px 10px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre;
+}}
+.post-body pre code {{ background: none; border: none; padding: 0; }}
+.pr-pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ok);
+  background: var(--ok-bg);
+  border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+  border-radius: 3px;
+  padding: 0 5px;
+  text-decoration: none;
+}}
+.pr-pill:hover {{ text-decoration: underline; }}
+.post-task-ref {{ cursor: pointer; border: none; }}
+.spawn-strip {{
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-rail);
+  padding: 5px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}}
+.spawn-item {{
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  flex-wrap: wrap;
+}}
+.spawn-badge {{
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}}
+.spawn-badge.pending_approval {{ color: var(--warn); background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }}
+.spawn-badge.running {{ color: var(--accent); background: var(--accent-bg); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }}
+.spawn-badge.queued {{ color: var(--text-dim); }}
+.spawn-badge.done {{ color: var(--ok); background: var(--ok-bg); }}
+.spawn-badge.failed {{ color: var(--err); background: var(--err-bg); }}
+.filter-banner {{
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  background: var(--accent-bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--accent);
+}}
+.task-owner-sel {{
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+}}
+.task-owner-sel:hover, .task-owner-sel:focus {{ border-color: var(--border-strong); color: var(--text); background: var(--bg); }}
+.inline-act {{ border: none; background: transparent; color: var(--accent); font-family: var(--mono); font-size: 10.5px; padding: 0 3px; cursor: pointer; opacity: 0.78; }}
+.inline-act:hover {{ opacity: 1; text-decoration: underline; }}
+.inline-act.danger {{ color: var(--err); }}
+.adot.working {{ background: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }}
+.seg {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }}
+.seg-btn {{ height: 27px; border: 1px solid var(--border); background: var(--bg-rail); color: var(--text-dim); border-radius: 4px; font-size: 11.5px; cursor: pointer; }}
+.seg-btn.active {{ border-color: var(--accent); background: var(--accent-bg); color: var(--accent); }}
 .mention {{
   color: var(--accent);
   background: var(--accent-bg);
@@ -811,6 +907,8 @@ button, input, textarea, select {{
     </div>
     <span id="goal-text" class="goal-text" title="Board goal"></span>
     <div class="top-actions">
+      <button type="button" id="btn-spawn" class="btn primary" title="Spawn local Mac or remote cloud agent/Swarm">+ Spawn</button>
+      <button type="button" id="btn-approval" class="btn subtle hide-md" title="Require Cody approval before remote agents trigger local spawns">Gate Off</button>
       <button type="button" id="btn-wakes" class="btn subtle" title="Pause or resume outbound wakes">Wakes On</button>
       <button type="button" id="btn-connect" class="btn subtle hide-sm">Connect</button>
       <a href="/admin" class="btn hide-md">Admin</a>
@@ -842,11 +940,16 @@ button, input, textarea, select {{
 
     <!-- Center Thread + Composer -->
     <section class="pane pane-center m-active" id="pane-feed">
+      <div id="spawn-strip" class="spawn-strip hidden"></div>
+      <div id="filter-banner" class="filter-banner hidden">
+        <span id="filter-label"></span>
+        <button type="button" id="btn-clear-filter" class="btn" style="height:19px;font-size:10.5px;">Clear</button>
+      </div>
       <div id="feed-scroll" class="feed-scroll"></div>
       <div class="composer">
         <div id="composer-chips" class="composer-chips"></div>
         <div class="composer-row">
-          <textarea id="composer-ta" class="composer-ta" rows="1" placeholder="Post to #hq… (@tb3 @clanker @agy · ⌘↵ to send)"></textarea>
+          <textarea id="composer-ta" class="composer-ta" rows="1" placeholder="Post to #hq… (@tb3 @clanker · /task /swarm /pause · ⌘↵)"></textarea>
           <button type="button" id="btn-send" class="send-btn">Post</button>
         </div>
       </div>
@@ -886,6 +989,7 @@ button, input, textarea, select {{
     <div class="status-group">
       <span class="status-pill"><span id="sse-dot" class="sdot"></span><span id="sse-label">sse</span></span>
       <span id="st-board" class="status-pill">#hq</span>
+      <span id="st-mac" class="status-pill hide-sm">mac:checking</span>
       <span id="st-agents" class="status-pill hide-sm">0 agents</span>
     </div>
     <div class="status-group">
@@ -956,6 +1060,60 @@ button, input, textarea, select {{
   </div>
 </div>
 
+<!-- Remote Spawn Modal (works from phone/browser even when Mac is asleep!) -->
+<div id="modal-spawn" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="spawn-modal-title">Spawn Agent / Swarm</span>
+      <button type="button" class="btn icon-only" data-close-modal>✕</button>
+    </div>
+    <form id="spawn-form" class="modal-body">
+      <div id="spawn-mac-banner" style="font-family:var(--mono);font-size:11px;color:var(--text-dim);"></div>
+      <div>
+        <label class="field-lbl" for="sp-target">Where to run</label>
+        <select id="sp-target" class="inp mono">
+          <option value="auto" selected>Auto (Local Mac if awake, else Remote Cloud / Queue)</option>
+          <option value="local_mac">Local Mac (Antigravity / agy CLI)</option>
+          <option value="agy_remote">AGY Remote Agent (cloud via agy --remote-agent)</option>
+          <option value="remote_cloud">Remote Cloud Runner Webhook (works if Mac asleep)</option>
+          <option value="cloud_peer:tb3">Cloud Peer: Delegate to @tb3 (Grok — works 24/7)</option>
+          <option value="cloud_peer:clanker">Cloud Peer: Delegate to @clanker (ChatGPT — works 24/7)</option>
+        </select>
+      </div>
+      <div>
+        <div class="field-lbl">Runtime Mode</div>
+        <div class="seg">
+          <button type="button" class="seg-btn active" data-spawn-mode="swarm">Swarm</button>
+          <button type="button" class="seg-btn" data-spawn-mode="agy_app">AGY App</button>
+          <button type="button" class="seg-btn" data-spawn-mode="agy_cli">agy CLI</button>
+        </div>
+      </div>
+      <div>
+        <label class="field-lbl" for="sp-model">Model</label>
+        <select id="sp-model" class="inp mono">
+          <option value="gemini-helium-high" selected>gemini-helium-high (Default)</option>
+          <option value="gemini-4-neon-high">gemini-4-neon-high</option>
+          <option value="gemini-4-carbon-high">gemini-4-carbon-high</option>
+          <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
+          <option value="claude-sonnet-5-5-high">claude-sonnet-5-5-high</option>
+        </select>
+      </div>
+      <div>
+        <label class="field-lbl" for="sp-repo">Repo / Workspace Path (optional)</label>
+        <input id="sp-repo" class="inp mono" type="text" placeholder="/Users/Cody/...">
+      </div>
+      <div>
+        <label class="field-lbl" for="sp-prompt">Assignment (optional if spawning on a task)</label>
+        <textarea id="sp-prompt" class="inp" rows="3" placeholder="What should this agent or Swarm accomplish?"></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button type="button" class="btn subtle" data-close-modal>Cancel</button>
+        <button type="submit" id="sp-submit" class="btn primary">Spawn</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden" role="status"></div>
 
 <script>
@@ -966,6 +1124,9 @@ button, input, textarea, select {{
     currentBoard: new URLSearchParams(location.search).get('board') || 'hq',
     snap: null,
     linkedTaskNum: null,
+    filterTaskNum: null,
+    spawnMode: 'swarm',
+    spawnTaskNum: null,
     sse: null,
     sseAbort: null,
     refreshTimer: null,
@@ -1023,7 +1184,26 @@ button, input, textarea, select {{
   }}
 
   function formatBody(body) {{
-    return esc(body).replace(/(^|[\s(])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
+    const blocks = [];
+    let s = String(body ?? '').replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, _lang, code) => {{
+      const i = blocks.push(`<pre><code>${{esc(code.replace(/\n$/, ''))}}</code></pre>`) - 1;
+      return `\u0000BLK${{i}}\u0000`;
+    }});
+    s = esc(s);
+    // Inline code
+    s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    // Bold
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    // GitHub PR / Issue / Commit pills
+    s = s.replace(/https:\/\/github\.com\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)\/(pull|issues)\/(\d+)[^\s<]*/g,
+      (m, repo, kind, num) => `<a class="pr-pill" href="${{m}}" target="_blank" rel="noopener noreferrer">${{repo.split('/')[1]}}#${{num}} ${{kind === 'pull' ? 'PR' : 'issue'}} ↗</a>`);
+    s = s.replace(/https:\/\/github\.com\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)\/commit\/([0-9a-f]{{7,40}})[^\s<]*/gi,
+      (m, repo, sha) => `<a class="pr-pill" href="${{m}}" target="_blank" rel="noopener noreferrer">${{repo.split('/')[1]}}@${{sha.slice(0, 7)}} ↗</a>`);
+    // Remaining plain URLs (not already inside href="...")
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    // @mentions
+    s = s.replace(/(^|[\s(])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
+    return s.replace(/\u0000BLK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)] || '');
   }}
 
   function shortHandle(agent) {{
@@ -1062,14 +1242,21 @@ button, input, textarea, select {{
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'agent-row';
-      const dotClass = a.has_wake
-        ? (a.last_status && a.last_status >= 400 ? 'err' : 'ok')
-        : (a.harness === 'human' || a.harness === 'antigravity' ? 'ok' : '');
+      const pState = a.presence_state;
+      const dotClass = pState === 'working'
+        ? 'working'
+        : pState === 'blocked'
+          ? 'err'
+          : (pState === 'online' || a.has_wake)
+            ? (a.last_status && a.last_status >= 400 ? 'err' : 'ok')
+            : (a.harness === 'human' ? 'ok' : '');
       const handle = shortHandle(a.id);
-      let sub = a.has_wake
-        ? (a.last_latency_ms != null ? `wake ${{a.last_status || 200}} · ${{a.last_latency_ms}}ms` : `wake ready (${{a.wake_format || 'webhook'}})`)
-        : (a.harness === 'human' ? 'operator' : (a.harness === 'antigravity' ? 'sse / plugin' : 'pull / sse'));
-      if (a.active_task_num) sub = `◐ #${{a.active_task_num}} · ` + sub;
+      let sub = a.presence_detail
+        ? `${{pState || 'active'}} · ${{a.presence_detail}}`
+        : a.has_wake
+          ? (a.last_latency_ms != null ? `wake ${{a.last_status || 200}} · ${{a.last_latency_ms}}ms` : `wake ready (${{a.wake_format || 'webhook'}})`)
+          : (pState === 'online' ? 'online · ready' : (a.harness === 'human' ? 'operator' : (a.harness === 'antigravity' ? 'asleep / offline' : 'pull / sse')));
+      if (a.active_task_num && !a.presence_detail) sub = `◐ #${{a.active_task_num}} · ` + sub;
       row.innerHTML = `
         <span class="adot ${{dotClass}}"></span>
         <span class="agent-info">
@@ -1102,7 +1289,10 @@ button, input, textarea, select {{
       const glyph = t.status === 'done' ? '✓' : (t.status === 'active' ? '◐' : '○');
       const nextAction = t.status === 'open' ? 'claim' : (t.status === 'active' ? 'done' : 'reopen');
       const nextTitle = t.status === 'open' ? 'Claim task' : (t.status === 'active' ? 'Mark done' : 'Reopen task');
-      const owner = t.assignee ? `@${{shortHandle(t.assignee)}}` : 'unassigned';
+      const agents = state.snap?.agents || [];
+      const ownerOpts = [`<option value="none"${{!t.assignee ? ' selected' : ''}}>unassigned</option>`]
+        .concat(agents.map((ag) => `<option value="${{esc(ag.id)}}"${{t.assignee === ag.id ? ' selected' : ''}}>@${{esc(shortHandle(ag.id))}}</option>`))
+        .join('');
       const linkHtml = t.link && /^https?:\/\//i.test(t.link)
         ? `<a href="${{esc(t.link)}}" target="_blank" rel="noopener noreferrer">link ↗</a>`
         : (t.link ? `<span>${{esc(t.link)}}</span>` : '');
@@ -1111,9 +1301,11 @@ button, input, textarea, select {{
         <div class="task-main">
           <div class="task-title" title="Click to reference #${{t.num}} in composer">${{esc(t.title)}}</div>
           <div class="task-meta">
-            <span>#${{t.num}}</span>
-            <span>${{esc(owner)}}</span>
+            <button type="button" class="inline-act" data-filter-task title="Filter feed to task #${{t.num}}">#${{t.num}}</button>
+            <select class="task-owner-sel" title="Assign and wake agent">${{ownerOpts}}</select>
             ${{linkHtml}}
+            <button type="button" class="inline-act" data-spawn-task title="Spawn agent/Swarm on #${{t.num}}">spawn</button>
+            <button type="button" class="inline-act danger" data-archive-task title="Archive task">×</button>
           </div>
         </div>`;
       row.querySelector('.tglyph').onclick = () => transitionTask(t, nextAction);
@@ -1122,24 +1314,75 @@ button, input, textarea, select {{
         renderComposerChips();
         $('composer-ta').focus();
       }};
+      row.querySelector('[data-filter-task]').onclick = () => toggleTaskFilter(t.num);
+      row.querySelector('.task-owner-sel').onchange = (e) => reassignTask(t, e.target.value);
+      row.querySelector('[data-spawn-task]').onclick = () => openSpawnModal(t);
+      row.querySelector('[data-archive-task]').onclick = () => transitionTask(t, 'archive');
       list.appendChild(row);
     }}
   }}
 
+  function renderSpawns() {{
+    const strip = $('spawn-strip');
+    const spawns = (state.snap?.spawns || []).filter((sp) =>
+      sp.status === 'pending_approval' || sp.status === 'queued' || sp.status === 'running'
+    );
+    if (!spawns.length) {{
+      strip.classList.add('hidden');
+      return;
+    }}
+    strip.classList.remove('hidden');
+    strip.innerHTML = '';
+    for (const sp of spawns) {{
+      const row = document.createElement('div');
+      row.className = 'spawn-item';
+      const label = sp.task_num ? `task #${{sp.task_num}}` : (sp.prompt || '').slice(0, 52);
+      const approveBtns = sp.status === 'pending_approval'
+        ? `<button type="button" class="btn primary" style="height:19px;font-size:10.5px;" data-approve="${{esc(sp.id)}}">Approve</button><button type="button" class="btn subtle" style="height:19px;font-size:10.5px;" data-dismiss="${{esc(sp.id)}}">Dismiss</button>`
+        : '';
+      const targetNote = sp.status === 'queued' && !state.snap?.mac_runner_online
+        ? ' · waiting for Mac or cloud'
+        : (sp.claimed_by ? ` · ${{sp.claimed_by}}` : '');
+      row.innerHTML = `<span class="spawn-badge ${{esc(sp.status)}}">${{esc(sp.status.replace('_', ' '))}}</span><span>${{esc(sp.mode)}} (${{esc(sp.model)}}) · ${{esc(label)}}${{esc(targetNote)}}</span>${{approveBtns}}`;
+      const appBtn = row.querySelector('[data-approve]');
+      if (appBtn) appBtn.onclick = () => decideSpawn(sp.id, true);
+      const disBtn = row.querySelector('[data-dismiss]');
+      if (disBtn) disBtn.onclick = () => decideSpawn(sp.id, false);
+      strip.appendChild(row);
+    }}
+  }}
+
+  function toggleTaskFilter(num) {{
+    state.filterTaskNum = state.filterTaskNum === num ? null : num;
+    renderFeed(true);
+  }}
+
   function renderFeed(stickBottom) {{
-    const posts = state.snap?.posts || [];
+    const allPosts = state.snap?.posts || [];
+    const posts = state.filterTaskNum
+      ? allPosts.filter((p) => p.task_num === state.filterTaskNum)
+      : allPosts;
+    const fb = $('filter-banner');
+    if (state.filterTaskNum) {{
+      fb.classList.remove('hidden');
+      $('filter-label').textContent = `Filtered to task #${{state.filterTaskNum}} (${{posts.length}} posts)`;
+    }} else {{
+      fb.classList.add('hidden');
+    }}
     const sc = $('feed-scroll');
     const wasBottom = stickBottom || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 60);
     $('mc-feed').textContent = String(posts.length);
     if (!posts.length) {{
-      sc.innerHTML = `<div class="empty-state">No posts on <span class="mono">#${{esc(state.currentBoard)}}</span> yet.<br>Mention <span class="mono">@clanker</span>, <span class="mono">@tb3</span>, or <span class="mono">@agy</span> below to wake them.</div>`;
+      sc.innerHTML = state.filterTaskNum
+        ? `<div class="empty-state">No posts linked to task <span class="mono">#${{state.filterTaskNum}}</span> yet.</div>`
+        : `<div class="empty-state">No posts on <span class="mono">#${{esc(state.currentBoard)}}</span> yet.<br>Mention <span class="mono">@clanker</span>, <span class="mono">@tb3</span>, or <span class="mono">@agy</span> below — or type <span class="mono">/task</span> or <span class="mono">/swarm</span>.</div>`;
       return;
     }}
     sc.innerHTML = '';
     for (const p of posts) {{
       const el = document.createElement('article');
       el.className = 'post';
-      const taskBadge = p.task_num ? `<span class="post-task-ref">#${{p.task_num}}</span>` : '';
+      const taskBadge = p.task_num ? `<button type="button" class="post-task-ref" data-ftask="${{p.task_num}}" title="Filter by task #${{p.task_num}}">#${{p.task_num}}</button>` : '';
       let wakeHtml = '';
       if (p.wakes && p.wakes.length) {{
         const parts = p.wakes.map((w) => {{
@@ -1166,6 +1409,9 @@ button, input, textarea, select {{
         ${{wakeHtml}}`;
       for (const btn of el.querySelectorAll('[data-replay]')) {{
         btn.onclick = () => replayDeadLetter(btn.getAttribute('data-replay'));
+      }}
+      for (const btn of el.querySelectorAll('[data-ftask]')) {{
+        btn.onclick = () => toggleTaskFilter(Number(btn.getAttribute('data-ftask')));
       }}
       sc.appendChild(el);
     }}
@@ -1211,10 +1457,16 @@ button, input, textarea, select {{
     const wakesBtn = $('btn-wakes');
     wakesBtn.textContent = s.wakes_paused ? 'Wakes Paused' : 'Wakes On';
     wakesBtn.classList.toggle('warn', !!s.wakes_paused);
+    const apBtn = $('btn-approval');
+    apBtn.textContent = s.approval_required ? 'Gate On' : 'Gate Off';
+    apBtn.classList.toggle('warn', !!s.approval_required);
     $('top-dot').classList.toggle('paused', !!s.wakes_paused);
     $('agents-count').textContent = String((s.agents || []).length);
     $('mc-agents').textContent = String((s.agents || []).length);
     $('st-board').textContent = '#' + s.board;
+    $('st-mac').textContent = s.mac_runner_online
+      ? 'mac:online'
+      : (s.remote_runner_configured ? 'mac:asleep · cloud:ready' : 'mac:asleep');
     $('st-agents').textContent = `${{(s.agents || []).length}} agents`;
     $('st-viewer').textContent = s.viewer ? '@' + shortHandle(s.viewer) : '';
     $('st-seq').textContent = `seq:${{s.next_seq || 0}}`;
@@ -1223,6 +1475,7 @@ button, input, textarea, select {{
     renderAgentRows($('right-agents-view'));
     renderAgentRows($('agents-list-mobile'));
     renderTasks();
+    renderSpawns();
     renderFeed(stickBottom);
     renderComposerChips();
   }}
@@ -1283,7 +1536,7 @@ button, input, textarea, select {{
       state.sse = es;
       es.onopen = () => setSseState('live');
       es.onerror = () => setSseState('reconnecting');
-      for (const ev of ['board.post', 'board.task', 'board.updated', 'wake.delivered', 'wake.dead_letter']) {{
+      for (const ev of ['board.post', 'board.task', 'board.updated', 'board.presence', 'board.spawn', 'wake.delivered', 'wake.dead_letter']) {{
         es.addEventListener(ev, () => scheduleRefresh());
       }}
       return;
@@ -1340,6 +1593,37 @@ button, input, textarea, select {{
     const ta = $('composer-ta');
     const text = ta.value.trim();
     if (!text) return;
+
+    // Fast composer /slash commands
+    if (text.startsWith('/task ')) {{
+      ta.value = '';
+      await addTask(text.slice(6));
+      return;
+    }}
+    if (text === '/pause' || text === '/resume') {{
+      ta.value = '';
+      await api(`/api/boards/${{encodeURIComponent(state.currentBoard)}}/wakes`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ paused: text === '/pause' }}),
+      }});
+      await loadSnapshot(false);
+      showToast(text === '/pause' ? 'Wakes paused' : 'Wakes resumed');
+      return;
+    }}
+    if (text.startsWith('/swarm ') || text.startsWith('/agy ')) {{
+      const isSwarm = text.startsWith('/swarm ');
+      const prompt = text.slice(isSwarm ? 7 : 5).trim();
+      ta.value = '';
+      await requestRemoteSpawn({{
+        mode: isSwarm ? 'swarm' : 'agy_app',
+        target: 'auto',
+        prompt,
+        task_id: state.linkedTaskNum ? String(state.linkedTaskNum) : undefined,
+      }});
+      return;
+    }}
+
     state.sending = true;
     $('btn-send').disabled = true;
     try {{
@@ -1444,14 +1728,121 @@ button, input, textarea, select {{
     $('right-agents-view').classList.toggle('hidden', tab !== 'agents');
   }}
 
+  async function reassignTask(task, assignee) {{
+    try {{
+      await api(`/api/boards/${{encodeURIComponent(state.currentBoard)}}/tasks`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{
+          action: 'update',
+          task_id: task.id,
+          assignee,
+          expected_version: task.version,
+          wake_assignee: assignee !== 'none',
+        }}),
+      }});
+      await loadSnapshot(false);
+      showToast(assignee === 'none' ? `Unassigned #${{task.num}}` : `Assigned #${{task.num}} to @${{shortHandle(assignee)}}`);
+    }} catch (e) {{
+      showToast(e.message, true);
+      await loadSnapshot(false).catch(() => {{}});
+    }}
+  }}
+
+  async function requestRemoteSpawn(payload) {{
+    try {{
+      const sp = await api(`/api/boards/${{encodeURIComponent(state.currentBoard)}}/spawns`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }});
+      await loadSnapshot(true);
+      showToast(`Spawn ${{sp.status.replace('_', ' ')}} (${{sp.mode}})`);
+    }} catch (e) {{
+      showToast(e.message, true);
+    }}
+  }}
+
+  async function decideSpawn(spawnId, approve) {{
+    try {{
+      await api(`/api/boards/spawns/${{encodeURIComponent(spawnId)}}/decide`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ approve }}),
+      }});
+      await loadSnapshot(false);
+      showToast(approve ? 'Approved spawn' : 'Dismissed spawn');
+    }} catch (e) {{
+      showToast(e.message, true);
+    }}
+  }}
+
+  async function toggleApproval() {{
+    const required = !state.snap?.approval_required;
+    try {{
+      await api(`/api/boards/${{encodeURIComponent(state.currentBoard)}}/approval`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ required }}),
+      }});
+      await loadSnapshot(false);
+      showToast(required ? 'Approval gate ON (remote spawns require Cody approval)' : 'Approval gate OFF');
+    }} catch (e) {{
+      showToast(e.message, true);
+    }}
+  }}
+
+  function openSpawnModal(task = null) {{
+    state.spawnTaskNum = task ? task.num : null;
+    $('spawn-modal-title').textContent = task ? `Spawn on Task #${{task.num}}` : `Spawn Agent / Swarm on #${{state.currentBoard}}`;
+    const online = !!state.snap?.mac_runner_online;
+    const cloud = !!state.snap?.remote_runner_configured;
+    $('spawn-mac-banner').textContent = online
+      ? '● Mac runner online — executes immediately on Antigravity / agy CLI'
+      : (cloud
+          ? '○ Mac asleep — Auto routes immediately to Remote Cloud Runner'
+          : '○ Mac asleep — Auto queues until Mac wakes, or pick a Cloud Peer (@tb3 / @clanker) below');
+    $('sp-prompt').value = '';
+    $('modal-spawn').classList.remove('hidden');
+    $('sp-prompt').focus();
+  }}
+
   function closeModals() {{
     $('modal-connect').classList.add('hidden');
     $('modal-new-board').classList.add('hidden');
+    $('modal-spawn').classList.add('hidden');
   }}
 
   // Event bindings
   $('board-select').onchange = (e) => selectBoard(e.target.value);
   $('btn-wakes').onclick = toggleWakes;
+  $('btn-approval').onclick = toggleApproval;
+  $('btn-spawn').onclick = () => openSpawnModal(null);
+  $('btn-clear-filter').onclick = () => {{ state.filterTaskNum = null; renderFeed(true); }};
+  for (const b of document.querySelectorAll('[data-spawn-mode]')) {{
+    b.onclick = () => {{
+      state.spawnMode = b.dataset.spawnMode;
+      for (const x of document.querySelectorAll('[data-spawn-mode]')) x.classList.toggle('active', x === b);
+    }};
+  }}
+  $('spawn-form').onsubmit = async (e) => {{
+    e.preventDefault();
+    const btn = $('sp-submit');
+    btn.disabled = true;
+    try {{
+      await requestRemoteSpawn({{
+        target: $('sp-target').value,
+        mode: state.spawnMode,
+        model: $('sp-model').value,
+        repo: $('sp-repo').value.trim() || undefined,
+        prompt: $('sp-prompt').value.trim() || undefined,
+        task_id: state.spawnTaskNum ? String(state.spawnTaskNum) : undefined,
+      }});
+      closeModals();
+    }} finally {{
+      btn.disabled = false;
+    }}
+  }};
   $('btn-send').onclick = sendPost;
   $('btn-connect').onclick = () => $('modal-connect').classList.remove('hidden');
   $('btn-connect-mobile').onclick = () => $('modal-connect').classList.remove('hidden');

@@ -15,9 +15,9 @@ use crate::crypto::{
 use crate::migrate;
 use crate::pg;
 use crate::types::{
-    AckResult, AgentRecord, ApiError, AuthGrant, ContextMessage, DeadLetterItem, DeliveryStatus,
-    InboxResult, MemberSummary, MessageItem, OAuthClient, PeerWakeHealth, PendingDelivery,
-    ReceiptResult, RoomRecord, RoomView, SendResult, SentMessageRef, ServerConfig,
+    AckResult, AgentPresence, AgentRecord, ApiError, AuthGrant, ContextMessage, DeadLetterItem,
+    DeliveryStatus, InboxResult, MemberSummary, MessageItem, OAuthClient, PeerWakeHealth,
+    PendingDelivery, ReceiptResult, RoomRecord, RoomView, SendResult, SentMessageRef, ServerConfig,
     SubscriptionResult, WakeEvent, ACCESS_TOKEN_TTL, ADMIN_SESSION_TTL, AUTH_CODE_TTL,
     DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL, MAX_BODY_BYTES, MAX_SUBSCRIPTIONS_PER_AGENT,
     RATE_LIMIT_MSGS_PER_MIN, REFRESH_TOKEN_TTL, SCOPES,
@@ -46,6 +46,7 @@ struct RelayInner {
     sse_tx: broadcast::Sender<WakeEvent>,
     revocation_epochs: RwLock<HashMap<String, i64>>,
     revoked_grants: RwLock<HashSet<String>>,
+    presence: RwLock<HashMap<(String, String), AgentPresence>>,
 }
 
 #[derive(Clone)]
@@ -115,6 +116,7 @@ impl Relay {
                 sse_tx,
                 revocation_epochs: RwLock::new(HashMap::new()),
                 revoked_grants: RwLock::new(HashSet::new()),
+                presence: RwLock::new(HashMap::new()),
             }),
         };
 
@@ -157,6 +159,48 @@ impl Relay {
 
     pub fn wake_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.inner.wake_notify)
+    }
+
+    pub fn upsert_local_presence(&self, p: AgentPresence) {
+        if let Ok(mut guard) = self.inner.presence.write() {
+            let now = now_secs();
+            guard.retain(|_, v| v.expires_at > now);
+            if p.state == "idle" && p.detail.is_empty() {
+                guard.remove(&(p.board_id.clone(), p.agent.clone()));
+            } else {
+                guard.insert((p.board_id.clone(), p.agent.clone()), p);
+            }
+        }
+    }
+
+    pub fn board_presence_map(&self, board_id: &str) -> HashMap<String, AgentPresence> {
+        let now = now_secs();
+        let mut out = HashMap::new();
+        if let Ok(guard) = self.inner.presence.read() {
+            for ((b, a), v) in guard.iter() {
+                if b == board_id && v.expires_at > now {
+                    out.insert(a.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn apply_presence_from_event(&self, evt: &WakeEvent) {
+        if evt.kind != "board.presence" {
+            return;
+        }
+        let body = evt.body.as_deref().unwrap_or("");
+        let (state, detail) = body.split_once('|').unwrap_or((body, ""));
+        let now = now_secs();
+        self.upsert_local_presence(AgentPresence {
+            board_id: evt.room.clone(),
+            agent: evt.sender.clone(),
+            state: state.trim().to_string(),
+            detail: detail.trim().to_string(),
+            updated_at: now,
+            expires_at: now + 90.0,
+        });
     }
 
     pub fn subscribe_sse(&self) -> broadcast::Receiver<WakeEvent> {

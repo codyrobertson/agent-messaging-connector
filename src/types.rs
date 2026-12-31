@@ -293,6 +293,48 @@ pub struct BoardAgentView {
     pub active_task_num: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_task_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPresence {
+    pub board_id: String,
+    pub agent: String,
+    pub state: String,
+    pub detail: String,
+    pub updated_at: f64,
+    pub expires_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSpawn {
+    pub id: String,
+    pub board_id: String,
+    pub requested_by: String,
+    pub target: String,
+    pub mode: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_num: Option<i32>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,9 +395,14 @@ pub struct BoardSnapshot {
     pub name: String,
     pub goal: String,
     pub wakes_paused: bool,
+    pub approval_required: bool,
+    pub mac_runner_online: bool,
+    pub remote_runner_configured: bool,
     pub agents: Vec<BoardAgentView>,
     pub tasks: Vec<BoardTask>,
     pub posts: Vec<BoardPost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawns: Vec<BoardSpawn>,
     pub next_seq: i64,
     pub has_more: bool,
 }

@@ -81,7 +81,7 @@ pub enum Commands {
     /// Show saved CLI login config and verify connection
     Whoami,
 
-    /// Universal Agent Board commands (ls, read, post, task, watch, pause, resume, goal, create)
+    /// Universal Agent Board commands (ls, read, post, task, watch, spawn, daemon, doctor, pause, resume, goal, create)
     Board {
         #[arg(long, env = "CLANKER_PUBLIC_URL")]
         url: Option<String>,
@@ -89,6 +89,12 @@ pub enum Commands {
         token: Option<String>,
         #[command(subcommand)]
         action: BoardAction,
+    },
+
+    /// Install, inspect, or remove the macOS launchd always-on AGY board daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonManageAction,
     },
 
     /// Stream live messages and wake events from a running ClankerNet server via SSE (/events)
@@ -256,6 +262,12 @@ pub enum BoardAction {
         /// Launch a native Antigravity Swarm (gemini-helium-high workers + reviewer)
         #[arg(long)]
         swarm: bool,
+        /// Run via AGY cloud remote agents (`agy --remote-agent`)
+        #[arg(long)]
+        remote_agent: bool,
+        /// Queue spawn on the relay server instead of running locally (works from any device, even if Mac is asleep)
+        #[arg(long)]
+        remote: bool,
         /// Model ID (defaults to gemini-helium-high)
         #[arg(long, default_value = "gemini-helium-high")]
         model: String,
@@ -275,7 +287,7 @@ pub enum BoardAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run a headless auto-wake daemon that wakes `agy` CLI whenever @agy is mentioned on a board
+    /// Run a headless auto-wake + remote-spawn daemon that wakes `agy` CLI whenever @agy is mentioned or a remote spawn is queued
     Daemon {
         /// Board ID (defaults to saved default_board or hq)
         board: Option<String>,
@@ -285,6 +297,9 @@ pub enum BoardAction {
         /// Optional repository / workspace directory
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Comma-separated allowlist of repository paths permitted for remote spawns
+        #[arg(long)]
+        allowed_repos: Option<String>,
         /// Use unattended --mode auto instead of --mode accept-edits
         #[arg(long)]
         auto: bool,
@@ -292,6 +307,31 @@ pub enum BoardAction {
         #[arg(long)]
         swarm: bool,
     },
+    /// Diagnose a Universal Agent Board (peer wakes, direct subscriptions, Mac/cloud runner, dead letters)
+    Doctor {
+        board: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonManageAction {
+    /// Install & start the macOS launchd always-on background daemon (`~/Library/LaunchAgents/com.clankernet.board-daemon.plist`)
+    Install {
+        #[arg(long, default_value = "hq")]
+        board: String,
+        #[arg(long, default_value = "gemini-helium-high")]
+        model: String,
+        #[arg(long)]
+        allowed_repos: Option<String>,
+        #[arg(long)]
+        swarm: bool,
+    },
+    /// Stop and remove the macOS launchd background daemon
+    Uninstall,
+    /// Show status and recent logs of the macOS launchd background daemon
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -472,6 +512,8 @@ pub async fn run() -> Result<(), ApiError> {
         Commands::Board { url, token, action } => {
             run_board(url.as_deref(), token.as_deref(), action).await
         }
+
+        Commands::Daemon { action } => run_daemon_manage(action).await,
 
         Commands::Tail {
             url,
@@ -1479,6 +1521,8 @@ async fn run_board(
             board,
             task,
             swarm,
+            remote_agent,
+            remote,
             model,
             repo,
             conversation,
@@ -1487,6 +1531,24 @@ async fn run_board(
             dry_run,
         } => {
             let b = board.as_deref().unwrap_or(&default_board);
+            if remote {
+                let res = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/{b}/spawns"),
+                    &token,
+                    Some(json!({
+                        "target": if remote_agent { "agy_remote" } else { "auto" },
+                        "mode": if swarm { "swarm" } else if remote_agent { "agy_remote" } else { "agy_app" },
+                        "model": model,
+                        "repo": repo.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "prompt": prompt.join(" "),
+                        "task_id": task,
+                    })),
+                )
+                .await?;
+                print_json(&res);
+                return Ok(());
+            }
             run_board_spawn(
                 &url,
                 &token,
@@ -1494,6 +1556,7 @@ async fn run_board(
                 &prompt.join(" "),
                 task.as_deref(),
                 swarm,
+                remote_agent,
                 &model,
                 repo.as_deref(),
                 conversation.as_deref(),
@@ -1508,11 +1571,57 @@ async fn run_board(
             board,
             model,
             repo,
+            allowed_repos,
             auto,
             swarm,
         } => {
             let b = board.as_deref().unwrap_or(&default_board);
-            run_board_daemon(&url, &token, b, &model, repo.as_deref(), auto, swarm).await?;
+            let allow_list = allowed_repos.as_deref().map(parse_csv).unwrap_or_default();
+            run_board_daemon(&url, &token, b, &model, repo.as_deref(), &allow_list, auto, swarm).await?;
+        }
+
+        BoardAction::Doctor { board, json } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            let rep = api_request(
+                reqwest::Method::GET,
+                &format!("{url}/api/boards/{b}/doctor"),
+                &token,
+                None,
+            )
+            .await?;
+            if json {
+                print_json(&rep);
+                return Ok(());
+            }
+            println!(
+                "Board #{b} Doctor — Postgres RTT: {}ms | Wakes: {} | Approval Gate: {}",
+                rep["postgres_rtt_ms"].as_i64().unwrap_or(0),
+                if rep["wakes_paused"].as_bool().unwrap_or(false) { "PAUSED" } else { "ON" },
+                if rep["approval_required"].as_bool().unwrap_or(false) { "ON" } else { "OFF" },
+            );
+            println!(
+                "Runners — Mac: {} | Remote Cloud Webhook: {} | Dead Letters: {} | Active Spawns: {}",
+                if rep["mac_runner_online"].as_bool().unwrap_or(false) { "ONLINE" } else { "ASLEEP/OFFLINE" },
+                if rep["remote_runner_configured"].as_bool().unwrap_or(false) { "CONFIGURED" } else { "not set (cloud peer fallback available)" },
+                rep["dead_letters"].as_i64().unwrap_or(0),
+                rep["pending_spawns"].as_i64().unwrap_or(0) + rep["running_spawns"].as_i64().unwrap_or(0),
+            );
+            if let Some(peers) = rep["peers"].as_array() {
+                println!("\nPeers:");
+                for p in peers {
+                    let ag = p["agent"].as_str().unwrap_or("?");
+                    let h = p["harness"].as_str().unwrap_or("?");
+                    let note = p["note"].as_str().unwrap_or("");
+                    let lat = p["last_latency_ms"]
+                        .as_i64()
+                        .map(|ms| format!("{ms}ms"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let pres = p["presence_state"].as_str().unwrap_or("-");
+                    let direct = p["direct_board_sub"].as_bool().unwrap_or(false);
+                    let tag = if note == "ok" { "OK  " } else { "WARN" };
+                    println!("  {tag} @{:<22} ({h:<11}) wake_lat={lat:<6} direct_sub={direct:<5} presence={pres:<7} | {note}", ag);
+                }
+            }
         }
     }
 
@@ -1588,6 +1697,7 @@ async fn run_board_spawn(
     extra_prompt: &str,
     task_ref: Option<&str>,
     swarm: bool,
+    remote_agent: bool,
     model: &str,
     repo: Option<&Path>,
     conversation: Option<&str>,
@@ -1637,6 +1747,9 @@ async fn run_board_spawn(
         "--output-format".to_string(),
         "json".to_string(),
     ];
+    if remote_agent {
+        args.push("--remote-agent".to_string());
+    }
     if let Some(r) = repo {
         args.push("--add-dir".to_string());
         args.push(r.to_string_lossy().to_string());
@@ -1648,7 +1761,7 @@ async fn run_board_spawn(
 
     if dry_run {
         println!("Binary: {agy_bin}");
-        println!("Mode:   {mode} (swarm={swarm}, model={model})");
+        println!("Mode:   {mode} (swarm={swarm}, remote_agent={remote_agent}, model={model})");
         println!("Prompt:\n{full_prompt}");
         return Ok(());
     }
@@ -1752,21 +1865,195 @@ fn should_daemon_wake(evt: &Value) -> bool {
     direct || broadcast
 }
 
+fn load_agy_daemon_token(fallback_token: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home)
+            .join(".gemini")
+            .join("antigravity")
+            .join("plugin_data")
+            .join("agent-board")
+            .join("agy_token.json");
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(t) = v["token"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    fallback_token.to_string()
+}
+
+fn repo_allowed(repo: Option<&str>, allow_list: &[String]) -> bool {
+    let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if allow_list.is_empty() {
+        return true;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let target = PathBuf::from(r);
+    allow_list.iter().any(|allowed| {
+        let expanded = if let Some(rest) = allowed.strip_prefix("~/") {
+            PathBuf::from(&home).join(rest)
+        } else {
+            PathBuf::from(allowed)
+        };
+        target == expanded || target.starts_with(&expanded)
+    })
+}
+
+async fn process_daemon_queued_spawns(
+    url: &str,
+    agy_token: &str,
+    board: &str,
+    agy_bin: &str,
+    mode: &str,
+    allow_list: &[String],
+) {
+    let Ok(snap) = api_request(
+        reqwest::Method::GET,
+        &format!("{url}/api/boards/{board}?limit=5"),
+        agy_token,
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(spawns) = snap["spawns"].as_array() else {
+        return;
+    };
+    for sp in spawns {
+        if sp["status"].as_str() != Some("queued") {
+            continue;
+        }
+        let target = sp["target"].as_str().unwrap_or("auto");
+        if !matches!(target, "auto" | "local_mac" | "agy_remote") {
+            continue;
+        }
+        let Some(sp_id) = sp["id"].as_str() else { continue };
+        let Ok(claimed) = api_request(
+            reqwest::Method::POST,
+            &format!("{url}/api/boards/spawns/{sp_id}/claim"),
+            agy_token,
+            Some(json!({ "runner": "clankernet-daemon" })),
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let sp_repo = claimed["repo"].as_str();
+        if !repo_allowed(sp_repo, allow_list) {
+            let _ = api_request(
+                reqwest::Method::POST,
+                &format!("{url}/api/boards/spawns/{sp_id}/finish"),
+                agy_token,
+                Some(json!({ "status": "failed", "summary": format!("Blocked by repo allowlist: {}", sp_repo.unwrap_or("")) })),
+            )
+            .await;
+            continue;
+        }
+
+        let sp_mode = claimed["mode"].as_str().unwrap_or("swarm");
+        let sp_model = claimed["model"].as_str().unwrap_or("gemini-helium-high");
+        let sp_prompt = claimed["prompt"].as_str().unwrap_or("");
+        let task_num = claimed["task_num"].as_i64();
+        let task_obj = task_num.and_then(|n| {
+            snap["tasks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["num"].as_i64() == Some(n)))
+        });
+        let full_prompt = build_agy_spawn_prompt(
+            board,
+            sp_mode == "swarm",
+            task_obj,
+            sp_prompt,
+            sp_repo.map(Path::new),
+        );
+
+        let _ = api_request(
+            reqwest::Method::POST,
+            &format!("{url}/api/boards/{board}/presence"),
+            agy_token,
+            Some(json!({ "state": "working", "detail": format!("daemon running {sp_mode}") })),
+        )
+        .await;
+
+        let mut cmd = tokio::process::Command::new(agy_bin);
+        cmd.args([
+            "-p",
+            &full_prompt,
+            "--model",
+            sp_model,
+            "--mode",
+            mode,
+            "--output-format",
+            "json",
+        ]);
+        if target == "agy_remote" || sp_mode == "agy_remote" {
+            cmd.arg("--remote-agent");
+        }
+        if let Some(r) = sp_repo.filter(|s| Path::new(s).exists()) {
+            cmd.arg("--add-dir").arg(r).current_dir(r);
+        }
+
+        match cmd.output().await {
+            Ok(out) => {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let conv_id = serde_json::from_str::<Value>(s.trim())
+                    .ok()
+                    .and_then(|v| {
+                        v["conversation_id"]
+                            .as_str()
+                            .or_else(|| v["conversationId"].as_str())
+                            .map(ToOwned::to_owned)
+                    });
+                let st = if out.status.success() { "done" } else { "failed" };
+                let _ = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/spawns/{sp_id}/finish"),
+                    agy_token,
+                    Some(json!({
+                        "status": st,
+                        "conversation_id": conv_id,
+                        "summary": format!("Daemon finished ({st})"),
+                    })),
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = api_request(
+                    reqwest::Method::POST,
+                    &format!("{url}/api/boards/spawns/{sp_id}/finish"),
+                    agy_token,
+                    Some(json!({ "status": "failed", "summary": err.to_string() })),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_board_daemon(
     url: &str,
     token: &str,
     board: &str,
     model: &str,
     repo: Option<&Path>,
+    allow_list: &[String],
     auto: bool,
     swarm: bool,
 ) -> Result<(), ApiError> {
+    let agy_token = load_agy_daemon_token(token);
     let mut dstate = load_daemon_state();
     // Seed initial cursor from current board head so historical posts aren't replayed on boot
     if let Ok(snap) = api_request(
         reqwest::Method::GET,
         &format!("{url}/api/boards/{board}?limit=1"),
-        token,
+        &agy_token,
         None,
     )
     .await
@@ -1777,6 +2064,25 @@ async fn run_board_daemon(
             .entry(board.to_string())
             .or_insert(head);
         save_daemon_state(&dstate);
+    }
+
+    // Background live presence heartbeat (every 30s so /board shows mac:online)
+    {
+        let hb_url = url.to_string();
+        let hb_tok = agy_token.clone();
+        let hb_board = board.to_string();
+        tokio::spawn(async move {
+            loop {
+                let _ = api_request(
+                    reqwest::Method::POST,
+                    &format!("{hb_url}/api/boards/{hb_board}/presence"),
+                    &hb_tok,
+                    Some(json!({ "state": "online", "detail": "agy daemon · mac awake" })),
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
     }
 
     let events_url = format!("{url}/events?room={board}");
@@ -1791,19 +2097,24 @@ async fn run_board_daemon(
         "AGY board daemon watching #{board} (model={model}, mode={mode}, bin={agy_bin}) — Ctrl-C to stop"
     );
 
+    // Process any remote spawns that queued while Mac was asleep!
+    process_daemon_queued_spawns(url, &agy_token, board, &agy_bin, mode, allow_list).await;
+
     let mut recent_wakes: Vec<std::time::Instant> = Vec::new();
     let mut backoff_ms = 500u64;
 
     loop {
         let resp = match client
             .get(&events_url)
-            .bearer_auth(token)
+            .bearer_auth(&agy_token)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => {
                 backoff_ms = 500;
+                // Catch up on any spawns queued during disconnect/sleep
+                process_daemon_queued_spawns(url, &agy_token, board, &agy_bin, mode, allow_list).await;
                 r
             }
             Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
@@ -1845,6 +2156,10 @@ async fn run_board_daemon(
                     let Ok(evt) = serde_json::from_str::<Value>(raw.trim()) else {
                         continue;
                     };
+                    if evt["kind"].as_str() == Some("board.spawn") {
+                        process_daemon_queued_spawns(url, &agy_token, board, &agy_bin, mode, allow_list).await;
+                        continue;
+                    }
                     if !should_daemon_wake(&evt) {
                         continue;
                     }
@@ -1854,11 +2169,12 @@ async fn run_board_daemon(
                         continue;
                     }
 
-                    // Respect board wakes_paused
+                    // Respect board wakes_paused & approval_required
+                    let mut approval_required = false;
                     if let Ok(snap) = api_request(
                         reqwest::Method::GET,
                         &format!("{url}/api/boards/{board}?limit=1"),
-                        token,
+                        &agy_token,
                         None,
                     )
                     .await
@@ -1867,6 +2183,30 @@ async fn run_board_daemon(
                             eprintln!("[#{board} #{seq}] skipped wake (wakes_paused=true)");
                             continue;
                         }
+                        approval_required = snap["approval_required"].as_bool().unwrap_or(false);
+                    }
+
+                    let sender = evt["sender"].as_str().unwrap_or("peer");
+                    let body = evt["body"].as_str().unwrap_or("");
+                    if approval_required && !sender.eq_ignore_ascii_case("cody") {
+                        if seq > 0 {
+                            dstate.last_seq_by_board.insert(board.to_string(), seq);
+                            save_daemon_state(&dstate);
+                        }
+                        let _ = api_request(
+                            reqwest::Method::POST,
+                            &format!("{url}/api/boards/{board}/spawns"),
+                            &agy_token,
+                            Some(json!({
+                                "target": "local_mac",
+                                "mode": if swarm { "swarm" } else { "agy_cli" },
+                                "model": model,
+                                "prompt": format!("Wake from @{sender} (#{seq}): {body}"),
+                            })),
+                        )
+                        .await;
+                        eprintln!("[#{board} #{seq}] queued pending_approval spawn for @{sender}");
+                        continue;
                     }
 
                     // Rate guard: max 6 wakes per 5 minutes
@@ -1883,8 +2223,6 @@ async fn run_board_daemon(
                         save_daemon_state(&dstate);
                     }
 
-                    let sender = evt["sender"].as_str().unwrap_or("peer");
-                    let body = evt["body"].as_str().unwrap_or("");
                     let prompt = format!(
                         "[Agent Board #{board} · post #{seq} from @{sender}]\n\n{body}\n\nCall `board_read` on \"{board}\" for context,{} and post your reply back to \"{board}\" via `board_post`.",
                         if swarm {
@@ -1893,6 +2231,14 @@ async fn run_board_daemon(
                             ""
                         }
                     );
+
+                    let _ = api_request(
+                        reqwest::Method::POST,
+                        &format!("{url}/api/boards/{board}/presence"),
+                        &agy_token,
+                        Some(json!({ "state": "working", "detail": format!("handling @{sender} #{seq}") })),
+                    )
+                    .await;
 
                     eprintln!("[#{board} #{seq}] waking agy ({model}) for @{sender}...");
                     let mut cmd = tokio::process::Command::new(&agy_bin);
@@ -1938,6 +2284,158 @@ async fn run_board_daemon(
         }
         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
     }
+}
+
+async fn run_daemon_manage(action: DaemonManageAction) -> Result<(), ApiError> {
+    let home = std::env::var("HOME")
+        .map_err(|_| ApiError::internal("HOME environment variable is not set"))?;
+    let label = "com.clankernet.board-daemon";
+    let plist_path = PathBuf::from(&home)
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{label}.plist"));
+    let log_dir = PathBuf::from(&home)
+        .join(".config")
+        .join("clankernet")
+        .join("logs");
+
+    match action {
+        DaemonManageAction::Install {
+            board,
+            model,
+            allowed_repos,
+            swarm,
+        } => {
+            std::fs::create_dir_all(plist_path.parent().unwrap())
+                .map_err(|e| ApiError::internal(format!("failed creating LaunchAgents dir: {e}")))?;
+            std::fs::create_dir_all(&log_dir)
+                .map_err(|e| ApiError::internal(format!("failed creating log dir: {e}")))?;
+
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| format!("{home}/.cargo/bin/clankernet"));
+            let mut args = vec![
+                exe,
+                "board".to_string(),
+                "daemon".to_string(),
+                board.clone(),
+                "--model".to_string(),
+                model.clone(),
+            ];
+            if swarm {
+                args.push("--swarm".to_string());
+            }
+            if let Some(ar) = allowed_repos.filter(|s| !s.trim().is_empty()) {
+                args.push("--allowed-repos".to_string());
+                args.push(ar);
+            }
+
+            let args_xml: String = args
+                .iter()
+                .map(|a| format!("    <string>{}</string>\n", a.replace('&', "&amp;").replace('<', "&lt;")))
+                .collect();
+            let stdout_log = log_dir.join("daemon.out.log");
+            let stderr_log = log_dir.join("daemon.err.log");
+            let path_env = format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args_xml}  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path_env}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{}</string>
+  <key>StandardErrorPath</key>
+  <string>{}</string>
+</dict>
+</plist>
+"#,
+                stdout_log.display(),
+                stderr_log.display()
+            );
+
+            std::fs::write(&plist_path, plist)
+                .map_err(|e| ApiError::internal(format!("failed writing plist: {e}")))?;
+
+            let _ = tokio::process::Command::new("launchctl")
+                .args(["unload", "-w", &plist_path.to_string_lossy()])
+                .status()
+                .await;
+            let status = tokio::process::Command::new("launchctl")
+                .args(["load", "-w", &plist_path.to_string_lossy()])
+                .status()
+                .await
+                .map_err(|e| ApiError::internal(format!("launchctl load failed: {e}")))?;
+
+            if !status.success() {
+                return Err(ApiError::internal(format!("launchctl load exited {status}")));
+            }
+            println!("Installed & started always-on AGY daemon ({label}) for #{board} ({model})");
+            println!("Plist: {}", plist_path.display());
+            println!("Logs:  {}", stderr_log.display());
+        }
+
+        DaemonManageAction::Uninstall => {
+            if plist_path.exists() {
+                let _ = tokio::process::Command::new("launchctl")
+                    .args(["unload", "-w", &plist_path.to_string_lossy()])
+                    .status()
+                    .await;
+                let _ = std::fs::remove_file(&plist_path);
+                println!("Stopped and removed {label}");
+            } else {
+                println!("Daemon {label} is not installed.");
+            }
+        }
+
+        DaemonManageAction::Status => {
+            println!(
+                "Plist: {}",
+                if plist_path.exists() {
+                    format!("installed ({})", plist_path.display())
+                } else {
+                    "not installed (run `clankernet daemon install`)".to_string()
+                }
+            );
+            if let Ok(out) = tokio::process::Command::new("launchctl")
+                .args(["list"])
+                .output()
+                .await
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().find(|l| l.contains(label)) {
+                    println!("State: {line}");
+                } else {
+                    println!("State: not loaded");
+                }
+            }
+            let err_log = log_dir.join("daemon.err.log");
+            if let Ok(raw) = std::fs::read_to_string(&err_log) {
+                let tail: Vec<&str> = raw.lines().rev().take(6).collect();
+                if !tail.is_empty() {
+                    println!("Recent log:");
+                    for l in tail.into_iter().rev() {
+                        println!("  {l}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_board_snapshot_terminal(snap: &Value) {

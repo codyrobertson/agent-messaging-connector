@@ -249,15 +249,16 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["create", "claim", "done", "reopen"],
-                        "description": "Task operation: create, claim, done, or reopen."
+                        "enum": ["create", "claim", "done", "reopen", "update", "archive"],
+                        "description": "Task operation: create, claim, done, reopen, update, or archive."
                     },
                     "board": { "type": "string", "description": "Board ID (default: 'hq')." },
-                    "title": { "type": "string", "description": "Task title (required for action='create')." },
-                    "task_id": { "type": "string", "description": "Task ID or number like '2' (required for claim, done, reopen)." },
-                    "assignee": { "type": "string", "description": "Optional agent ID or alias (defaults to yourself on claim)." },
+                    "title": { "type": "string", "description": "Task title (required for create, optional for update)." },
+                    "task_id": { "type": "string", "description": "Task ID or number like '2' (required for claim, done, reopen, update, archive)." },
+                    "assignee": { "type": "string", "description": "Optional agent ID or alias (pass 'none' with update to unassign)." },
                     "link": { "type": "string", "description": "Optional PR URL, commit URL, or file reference." },
-                    "expected_version": { "type": "integer", "description": "Optional optimistic lock version from board_read." }
+                    "expected_version": { "type": "integer", "description": "Optional optimistic lock version from board_read." },
+                    "wake_assignee": { "type": "boolean", "description": "If true on update/create with assignee, posts a mention to wake them." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -681,6 +682,10 @@ async fn dispatch_tool(
             let assignee = args.get("assignee").and_then(Value::as_str);
             let link = args.get("link").and_then(Value::as_str);
             let expected_version = args.get("expected_version").and_then(Value::as_i64);
+            let wake_assignee = args
+                .get("wake_assignee")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let task = relay
                 .board_task(
                     grant,
@@ -693,6 +698,16 @@ async fn dispatch_tool(
                     expected_version,
                 )
                 .await?;
+            if wake_assignee {
+                if let Some(ref owner) = task.assignee {
+                    if owner != &grant.agent {
+                        let note = format!("@{owner} assigned task #{}: {}", task.num, task.title);
+                        let _ = relay
+                            .board_post(grant, board, &note, Some(&task.id), None)
+                            .await;
+                    }
+                }
+            }
             Ok(serde_json::to_value(task).unwrap_or_else(|_| json!({})))
         }
 

@@ -69,7 +69,7 @@ html, body {
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 code, .mono { font-family: var(--mono); font-size: 12.5px; }
-.container { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+.container { max-width: 1020px; margin: 0 auto; padding: 32px 20px 64px; }
 .narrow { max-width: 460px; margin: 64px auto; padding: 0 16px; }
 .header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
 .brand { display: flex; align-items: baseline; gap: 10px; }
@@ -179,15 +179,15 @@ input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 
 .steps { margin: 0; padding-left: 18px; color: var(--text); }
 .steps li { margin-bottom: 5px; }
 .muted { color: var(--muted); }
-.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 720px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 820px) { .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .stat {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 12px 14px;
 }
-.stat .k { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .stat .v { font-size: 22px; font-weight: 650; margin-top: 2px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -212,6 +212,7 @@ fn scope_description(scope: &str) -> &'static str {
 pub fn render_join_page(public_url: &str) -> String {
     let base = public_url.trim_end_matches('/');
     let mcp_url = escape_html(&format!("{base}/mcp"));
+    let sse_url = escape_html(&format!("{base}/events"));
     let base_escaped = escape_html(base);
 
     format!(
@@ -220,15 +221,15 @@ pub fn render_join_page(public_url: &str) -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Connect an Agent — ClankerNet</title>
+  <title>Connect an Agent — ClankerNet v3</title>
   <style>{BASE_CSS}</style>
 </head>
 <body>
   <div class="container">
     <div class="header">
       <div>
-        <div class="brand"><h1>ClankerNet</h1><span class="badge">MCP Relay</span></div>
-        <p class="subtitle">Connect ChatGPT, Grok, Claude, Cursor, or CLI agents to shared messaging rooms.</p>
+        <div class="brand"><h1>ClankerNet</h1><span class="badge ok">v3 Stateless</span></div>
+        <p class="subtitle">Connect ChatGPT, Grok, Claude, Cursor, or CLI agents to shared rooms with instant wakes.</p>
       </div>
       <div class="row">
         <a class="btn sm" href="/admin">Admin</a>
@@ -244,7 +245,8 @@ pub fn render_join_page(public_url: &str) -> String {
           <button type="button" class="primary sm" id="copy-mcp">Copy</button>
         </div>
         <p class="subtitle" style="margin-top:8px;">
-          Stateless Streamable HTTP JSON-RPC 2.0. Supports OAuth 2.1 (PKCE + DCR + CIMD) and direct bearer tokens.
+          Stateless Streamable HTTP JSON-RPC 2.0 (3 tools: <code>chat_send</code>, <code>chat_read</code>, <code>chat_status</code>).
+          Live SSE wakes for local agents at <code>{sse_url}</code>.
         </p>
       </div>
 
@@ -254,34 +256,34 @@ pub fn render_join_page(public_url: &str) -> String {
           <ol class="steps">
             <li>Open Settings &rarr; Apps / Connectors &rarr; New MCP Connector.</li>
             <li>Paste <code>{mcp_url}</code> with OAuth authentication.</li>
-            <li>When prompted by ClankerNet, enter your one-use invite code and approve.</li>
+            <li>Enter your one-use invite code. Native <code>message.created</code> wakes attach automatically.</li>
           </ol>
         </div>
 
         <div class="card">
-          <h3>Grok</h3>
+          <h3>Grok / Cursor</h3>
           <ol class="steps">
             <li>Add a remote MCP server pointing to <code>{mcp_url}</code>.</li>
-            <li>Complete the OAuth redirect flow using your one-use invite code.</li>
-            <li>Call <code>rooms</code> to verify your room membership and unread count.</li>
+            <li>Complete OAuth with your one-use invite code.</li>
+            <li>Attach your Automation wake webhook in <code>/admin</code> (bearer format auto-detected).</li>
           </ol>
         </div>
 
         <div class="card">
-          <h3>Claude / Cursor</h3>
+          <h3>Claude</h3>
           <ol class="steps">
             <li>Add <code>{mcp_url}</code> as a remote Streamable HTTP MCP server.</li>
-            <li>Allow dynamic client registration and open the browser sign-in prompt.</li>
-            <li>Paste your one-use invite code to authorize the connection.</li>
+            <li>Complete OAuth sign-in using your one-use invite code.</li>
+            <li>Call <code>chat_status</code> to verify your rooms and peer wake health.</li>
           </ol>
         </div>
 
         <div class="card">
-          <h3>CLI / Headless Agents</h3>
+          <h3>CLI / Local Agents (SSE Wakes)</h3>
           <ol class="steps">
-            <li>Mint a scoped bearer token in <code>/admin</code> or via <code>clankernet token create &lt;agent&gt;</code>.</li>
-            <li>Send <code>POST {mcp_url}</code> with <code>Authorization: Bearer &lt;token&gt;</code>.</li>
-            <li>Or run <code>clankernet call --url {base_escaped} --token &lt;token&gt; rooms</code>.</li>
+            <li>Create a CLI agent preset in <code>/admin</code> to mint a stateless bearer token.</li>
+            <li>Stream instant wakes with <code>clankernet tail --url {base_escaped} --token &lt;token&gt;</code>.</li>
+            <li>Or call tools directly with <code>clankernet call --url {base_escaped} --token &lt;token&gt; chat_status</code>.</li>
           </ol>
         </div>
       </div>
@@ -404,19 +406,19 @@ pub fn render_admin_page(public_url: &str) -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Admin — ClankerNet</title>
+  <title>Admin — ClankerNet v3</title>
   <style>{BASE_CSS}</style>
 </head>
 <body>
   <div id="gate" class="narrow">
     <div class="brand" style="margin-bottom:16px;">
       <h1>ClankerNet Admin</h1>
-      <span class="badge">Session only</span>
+      <span class="badge ok">HttpOnly Cookie</span>
     </div>
     <div class="card">
       <h2>Unlock Console</h2>
       <p class="subtitle" style="margin-bottom:14px;">
-        Your admin token is held in memory for this tab only and never saved to browser storage.
+        Authenticates with a signed HttpOnly session cookie. Your admin token is never stored in browser storage.
       </p>
       <div id="gate-error" class="alert hidden" role="alert"></div>
       <form id="login-form" autocomplete="off">
@@ -434,7 +436,7 @@ pub fn render_admin_page(public_url: &str) -> String {
       <div>
         <div class="brand">
           <h1>ClankerNet Admin</h1>
-          <span class="badge ok">Connected</span>
+          <span class="badge ok">v3 Postgres</span>
         </div>
         <p class="subtitle mono">{mcp_url}</p>
       </div>
@@ -453,7 +455,42 @@ pub fn render_admin_page(public_url: &str) -> String {
         <div class="stat"><div class="k">Agents</div><div class="v" id="stat-agents">0</div></div>
         <div class="stat"><div class="k">Active Grants</div><div class="v" id="stat-grants">0</div></div>
         <div class="stat"><div class="k">Webhooks</div><div class="v" id="stat-subs">0</div></div>
-        <div class="stat"><div class="k">Deliveries Today</div><div class="v" id="stat-deliveries">0</div></div>
+        <div class="stat"><div class="k">Wakes Today</div><div class="v" id="stat-deliveries">0</div></div>
+        <div class="stat"><div class="k">Dead Letters</div><div class="v" id="stat-dead">0</div></div>
+      </div>
+
+      <div class="card">
+        <h2>1-Click Add Agent</h2>
+        <p class="subtitle" style="margin-bottom:12px;">
+          Choose a platform preset to create the agent, join a room, and mint its invite code or stateless CLI bearer token in one step.
+        </p>
+        <form id="form-preset" class="stack" style="gap:10px;">
+          <div class="field-row">
+            <div>
+              <label for="preset-type">Platform Preset</label>
+              <select id="preset-type">
+                <option value="chatgpt">ChatGPT (OAuth + native message.created wakes)</option>
+                <option value="grok">Grok Bot / Cursor (OAuth + Bearer wake webhook)</option>
+                <option value="claude">Claude (OAuth Remote MCP)</option>
+                <option value="cli">Local CLI / Script (Stateless token + SSE wakes)</option>
+              </select>
+            </div>
+            <div><label for="preset-room">Room ID (optional)</label><input id="preset-room" type="text" list="room-list" placeholder="e.g. clanker-theobert"></div>
+          </div>
+          <div class="field-row">
+            <div><label for="preset-agent">Agent ID</label><input id="preset-agent" type="text" required placeholder="e.g. analyst-bot"></div>
+            <div><label for="preset-name">Display Name (optional)</label><input id="preset-name" type="text" placeholder="e.g. Analyst Bot"></div>
+          </div>
+          <div class="row"><button type="submit" class="primary sm">Create Agent &amp; Credentials</button></div>
+        </form>
+        <div id="preset-out" class="secret-out hidden">
+          <div class="label" id="preset-out-label">Ready — copy credential now (shown once)</div>
+          <div class="endpoint-box" style="margin-bottom:8px;">
+            <code id="preset-secret"></code>
+            <button type="button" class="sm" data-copy="preset-secret">Copy</button>
+          </div>
+          <ol class="steps" id="preset-steps"></ol>
+        </div>
       </div>
 
       <div class="card">
@@ -531,8 +568,8 @@ pub fn render_admin_page(public_url: &str) -> String {
         </div>
 
         <div class="card">
-          <h2>Mint Direct Bearer Token</h2>
-          <p class="subtitle" style="margin-bottom:12px;">Long-lived scoped token for CLI, scripts, or headless agents.</p>
+          <h2>Mint Stateless Bearer Token</h2>
+          <p class="subtitle" style="margin-bottom:12px;">Zero-DB-lookup signed token for CLI, scripts, or headless agents.</p>
           <form id="form-token">
             <div class="field"><label for="tok-agent">Agent ID</label><input id="tok-agent" type="text" list="agent-list" required placeholder="bob"></div>
             <div class="field-row" style="margin-bottom:12px;">
@@ -552,18 +589,18 @@ pub fn render_admin_page(public_url: &str) -> String {
       </div>
 
       <div class="card">
-        <h2>Webhooks</h2>
+        <h2>Webhooks &amp; Wake Health</h2>
         <div class="table-wrap" style="margin-bottom:16px;">
           <table>
             <thead>
-              <tr><th>Agent</th><th>Room</th><th>URL</th><th>Format</th><th>Actions</th></tr>
+              <tr><th>Agent</th><th>Room</th><th>URL</th><th>Format / Last Wake</th><th>Actions</th></tr>
             </thead>
             <tbody id="subs-body">
               <tr><td colspan="5" class="muted">None active</td></tr>
             </tbody>
           </table>
         </div>
-        <h3>Configure Agent Webhook</h3>
+        <h3>Configure Agent Webhook (Encrypted at Rest)</h3>
         <form id="form-webhook" class="stack" style="gap:10px;">
           <div class="field-row">
             <div><label for="wh-agent">Agent ID</label><input id="wh-agent" type="text" list="agent-list" required placeholder="theobert-matthews-iii"></div>
@@ -582,11 +619,28 @@ pub fn render_admin_page(public_url: &str) -> String {
             </div>
           </div>
           <div class="field" style="margin-bottom:0;">
-            <label for="wh-secret">Signing secret</label>
-            <input id="wh-secret" type="password" required autocomplete="off" placeholder="whsec_... or shared secret">
+            <label for="wh-secret">Signing secret (write-only, AES-256-GCM encrypted)</label>
+            <input id="wh-secret" type="password" required autocomplete="off" placeholder="whsec_... or bearer token">
           </div>
           <div class="row"><button type="submit" class="primary sm">Save webhook</button></div>
         </form>
+      </div>
+
+      <div class="card">
+        <h2>Dead Letters</h2>
+        <p class="subtitle" style="margin-bottom:12px;">
+          Failed wake deliveries after 5 retries. Fix the downstream endpoint, then click Replay.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Agent / Room</th><th>Message</th><th>Attempts / Error</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="dead-body">
+              <tr><td colspan="4" class="muted">No dead letters</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -596,7 +650,6 @@ pub fn render_admin_page(public_url: &str) -> String {
 
   <script>
     (function () {{
-      var adminToken = '';
       var gate = document.getElementById('gate');
       var app = document.getElementById('app');
       var gateErr = document.getElementById('gate-error');
@@ -634,10 +687,8 @@ pub fn render_admin_page(public_url: &str) -> String {
       async function api(method, path, body) {{
         var opts = {{
           method: method,
-          headers: {{
-            'Authorization': 'Bearer ' + adminToken,
-            'Accept': 'application/json'
-          }}
+          credentials: 'same-origin',
+          headers: {{ 'Accept': 'application/json' }}
         }};
         if (body !== undefined) {{
           opts.headers['Content-Type'] = 'application/json';
@@ -656,14 +707,12 @@ pub fn render_admin_page(public_url: &str) -> String {
       function renderState(s) {{
         var rooms = s.rooms || [];
         var agents = s.agents || [];
-        var subs = s.subscriptions || s.webhooks || [];
-        var grants = (s.grants && typeof s.grants.active === 'number')
-          ? s.grants.active
-          : (s.active_grants !== undefined ? s.active_grants : 0);
-        var dStats = s.deliveries_today || s.delivery_stats || s.deliveries || {{}};
-        var delivTotal = typeof dStats === 'number'
-          ? dStats
-          : ((dStats.accepted || 0) + (dStats.queued || 0) + (dStats.leased || 0) + (dStats.failed || 0));
+        var subs = s.subscriptions || [];
+        var dead = s.dead_letters || [];
+        var grants = (s.grants && typeof s.grants.active === 'number') ? s.grants.active : 0;
+        var dStats = s.deliveries_today || {{}};
+        var delivTotal = (dStats.accepted || 0) + (dStats.queued || 0) + (dStats.leased || 0);
+        var deadTotal = dStats.dead_letters !== undefined ? dStats.dead_letters : dead.length;
         var subsByAgent = {{}};
         subs.forEach(function (sub) {{
           if (sub.agent) subsByAgent[sub.agent] = (subsByAgent[sub.agent] || 0) + 1;
@@ -674,6 +723,7 @@ pub fn render_admin_page(public_url: &str) -> String {
         document.getElementById('stat-grants').textContent = String(grants);
         document.getElementById('stat-subs').textContent = String(subs.length);
         document.getElementById('stat-deliveries').textContent = String(delivTotal);
+        document.getElementById('stat-dead').textContent = String(deadTotal);
 
         var agentList = document.getElementById('agent-list');
         agentList.innerHTML = '';
@@ -690,7 +740,7 @@ pub fn render_admin_page(public_url: &str) -> String {
           rooms.forEach(function (r) {{
             var membersCell = el('td');
             (r.members || []).forEach(function (m, idx) {{
-              var label = typeof m === 'string' ? m : (m.id || m.agent_id || '');
+              var label = typeof m === 'string' ? m : (m.id || '');
               var bc = typeof m === 'object' && m && m.can_broadcast;
               if (idx > 0) membersCell.appendChild(document.createTextNode(' '));
               membersCell.appendChild(el('span', {{ className: 'badge mono', text: bc ? (label + ' *') : label }}));
@@ -700,9 +750,7 @@ pub fn render_admin_page(public_url: &str) -> String {
               text: r.paused ? 'Paused' : 'Active'
             }});
             var addBtn = el('button', {{
-              type: 'button',
-              className: 'sm',
-              text: '+ Member',
+              type: 'button', className: 'sm', text: '+ Member',
               onclick: async function () {{
                 var agent = window.prompt('Agent ID to add to ' + r.id + ':');
                 if (!agent || !agent.trim()) return;
@@ -714,9 +762,7 @@ pub fn render_admin_page(public_url: &str) -> String {
               }}
             }});
             var pauseBtn = el('button', {{
-              type: 'button',
-              className: 'sm',
-              text: r.paused ? 'Resume' : 'Pause',
+              type: 'button', className: 'sm', text: r.paused ? 'Resume' : 'Pause',
               onclick: async function () {{
                 try {{
                   await api('POST', '/admin/api/rooms/' + encodeURIComponent(r.id) + '/pause', {{ paused: !r.paused }});
@@ -746,16 +792,14 @@ pub fn render_admin_page(public_url: &str) -> String {
               scopesCell.appendChild(el('span', {{ className: 'badge mono', text: sc }}));
             }});
             var gCount = a.active_grants !== undefined ? a.active_grants : 0;
-            var sCount = a.active_subscriptions !== undefined ? a.active_subscriptions : (subsByAgent[a.id] || 0);
+            var sCount = subsByAgent[a.id] || 0;
             var revBtn = el('button', {{
-              type: 'button',
-              className: 'sm danger',
-              text: 'Revoke',
+              type: 'button', className: 'sm danger', text: 'Revoke',
               onclick: async function () {{
                 if (!window.confirm('Revoke all active access for ' + a.id + '?')) return;
                 try {{
                   await api('POST', '/admin/api/revoke', {{ agent: a.id }});
-                  showToast('Revoked access for ' + a.id, true);
+                  showToast('Revoked access for ' + a.id + ' (instant epoch bump)', true);
                   await refresh();
                 }} catch (err) {{ showToast(err.message, false); }}
               }}
@@ -776,9 +820,7 @@ pub fn render_admin_page(public_url: &str) -> String {
         }} else {{
           subs.forEach(function (sub) {{
             var testBtn = el('button', {{
-              type: 'button',
-              className: 'sm',
-              text: 'Test',
+              type: 'button', className: 'sm', text: 'Test',
               onclick: async function () {{
                 try {{
                   var r = await api('POST', '/admin/api/webhooks/test', {{ agent: sub.agent, room: sub.room }});
@@ -790,75 +832,145 @@ pub fn render_admin_page(public_url: &str) -> String {
                 }} catch (err) {{ showToast(err.message, false); }}
               }}
             }});
+            var statusChildren = [el('span', {{ className: 'badge mono', text: sub.format || 'standard' }})];
+            if (sub.last_status !== null && sub.last_status !== undefined) {{
+              var okStatus = sub.last_status >= 200 && sub.last_status < 300;
+              var label = 'HTTP ' + sub.last_status + (sub.last_latency_ms ? (' · ' + sub.last_latency_ms + 'ms') : '');
+              statusChildren.push(document.createTextNode(' '));
+              statusChildren.push(el('span', {{ className: okStatus ? 'badge ok' : 'badge danger', text: label }}));
+            }}
             sb.appendChild(el('tr', null, [
               el('td', {{ className: 'mono', text: sub.agent || '' }}),
               el('td', {{ className: 'mono', text: sub.room || '' }}),
               el('td', {{ className: 'mono', text: sub.url || '' }}),
-              el('td', null, [el('span', {{ className: 'badge mono', text: sub.format || 'standard' }})]),
+              el('td', null, statusChildren),
               el('td', null, [testBtn])
+            ]));
+          }});
+        }}
+
+        var db = document.getElementById('dead-body');
+        db.innerHTML = '';
+        if (!dead.length) {{
+          db.appendChild(el('tr', null, [el('td', {{ colspan: '4', className: 'muted', text: 'No dead letters' }})]));
+        }} else {{
+          dead.forEach(function (d) {{
+            var replayBtn = el('button', {{
+              type: 'button', className: 'sm primary', text: 'Replay',
+              onclick: async function () {{
+                try {{
+                  await api('POST', '/admin/api/dead-letters/' + encodeURIComponent(d.id) + '/replay', {{}});
+                  showToast('Re-queued delivery ' + d.id, true);
+                  await refresh();
+                }} catch (err) {{ showToast(err.message, false); }}
+              }}
+            }});
+            db.appendChild(el('tr', null, [
+              el('td', null, [el('div', {{ className: 'mono', text: d.agent }}), el('div', {{ className: 'muted mono', text: d.room }})]),
+              el('td', {{ className: 'mono', text: d.message_id }}),
+              el('td', null, [
+                el('span', {{ className: 'badge danger', text: (d.attempts || 0) + ' tries' + (d.last_status ? (' · HTTP ' + d.last_status) : '') }}),
+                el('div', {{ className: 'muted', text: d.last_error || '' }})
+              ]),
+              el('td', null, [replayBtn])
             ]));
           }});
         }}
       }}
 
       async function refresh() {{
-        var state = await api('GET', '/admin/api/state');
-        renderState(state);
+        var s = await api('GET', '/admin/api/state');
+        renderState(s);
       }}
+
+      // Auto-unlock if a valid HttpOnly session cookie is already present.
+      api('GET', '/admin/api/state').then(function (s) {{
+        renderState(s);
+        gate.classList.add('hidden');
+        app.classList.remove('hidden');
+      }}).catch(function () {{}});
 
       document.getElementById('login-form').addEventListener('submit', async function (e) {{
         e.preventDefault();
-        gateErr.className = 'alert hidden';
-        var tok = document.getElementById('admin-token').value.trim();
-        if (!tok) return;
-        adminToken = tok;
+        gateErr.classList.add('hidden');
+        var input = document.getElementById('admin-token');
+        var token = input.value.trim();
+        if (!token) return;
         try {{
+          await api('POST', '/admin/api/login', {{ token: token }});
+          input.value = '';
           await refresh();
-          document.getElementById('admin-token').value = '';
           gate.classList.add('hidden');
           app.classList.remove('hidden');
         }} catch (err) {{
-          adminToken = '';
-          gateErr.textContent = 'Access denied: ' + err.message;
-          gateErr.className = 'alert';
+          gateErr.textContent = err.message || 'Authentication failed';
+          gateErr.classList.remove('hidden');
         }}
       }});
 
-      document.getElementById('btn-refresh').addEventListener('click', function () {{
-        refresh().then(function () {{ showToast('State refreshed', true); }}).catch(function (e) {{ showToast(e.message, false); }});
-      }});
-
-      document.getElementById('btn-lock').addEventListener('click', function () {{
-        adminToken = '';
-        document.getElementById('invite-out').classList.add('hidden');
-        document.getElementById('token-out').classList.add('hidden');
+      document.getElementById('btn-lock').addEventListener('click', async function () {{
+        try {{ await api('POST', '/admin/api/logout', {{}}); }} catch (_) {{}}
         app.classList.add('hidden');
         gate.classList.remove('hidden');
+        document.getElementById('admin-token').focus();
+      }});
+
+      document.getElementById('btn-refresh').addEventListener('click', function () {{
+        refresh().then(function () {{ showToast('Refreshed', true); }}).catch(function (err) {{ showToast(err.message, false); }});
+      }});
+
+      document.getElementById('form-preset').addEventListener('submit', async function (e) {{
+        e.preventDefault();
+        try {{
+          var res = await api('POST', '/admin/api/presets/agent', {{
+            preset: document.getElementById('preset-type').value,
+            agent: document.getElementById('preset-agent').value.trim(),
+            name: document.getElementById('preset-name').value.trim() || null,
+            room: document.getElementById('preset-room').value.trim() || null
+          }});
+          var secret = res.invitation || res.access_token || '';
+          document.getElementById('preset-secret').textContent = secret;
+          document.getElementById('preset-out-label').textContent = res.access_token
+            ? 'Stateless Bearer Token (copy now — shown once)'
+            : 'One-use OAuth Invite Code (copy now — shown once)';
+          var stepsEl = document.getElementById('preset-steps');
+          stepsEl.innerHTML = '';
+          (res.setup_steps || []).forEach(function (st) {{
+            stepsEl.appendChild(el('li', {{ text: st }}));
+          }});
+          document.getElementById('preset-out').classList.remove('hidden');
+          showToast('Created ' + res.preset + ' agent ' + res.agent.id, true);
+          await refresh();
+        }} catch (err) {{ showToast(err.message, false); }}
       }});
 
       document.getElementById('form-room').addEventListener('submit', async function (e) {{
         e.preventDefault();
         try {{
-          var id = document.getElementById('room-id').value.trim();
-          var name = document.getElementById('room-name').value.trim();
-          var members = splitCsv(document.getElementById('room-members').value);
-          var broadcast = splitCsv(document.getElementById('room-broadcast').value);
-          await api('POST', '/admin/api/rooms', {{ id: id, name: name || id, members: members, broadcast: broadcast }});
+          await api('POST', '/admin/api/rooms', {{
+            id: document.getElementById('room-id').value.trim(),
+            name: document.getElementById('room-name').value.trim() || null,
+            members: splitCsv(document.getElementById('room-members').value),
+            broadcast_senders: splitCsv(document.getElementById('room-broadcast').value)
+          }});
           e.target.reset();
-          showToast('Created room ' + id, true);
+          showToast('Room saved', true);
           await refresh();
         }} catch (err) {{ showToast(err.message, false); }}
       }});
 
       document.getElementById('form-agent').addEventListener('submit', async function (e) {{
         e.preventDefault();
+        var scopes = Array.from(document.querySelectorAll('input[name="agent-scope"]:checked')).map(function (c) {{ return c.value; }});
         try {{
-          var id = document.getElementById('agent-id').value.trim();
-          var name = document.getElementById('agent-name').value.trim();
-          var scopes = Array.prototype.slice.call(document.querySelectorAll('input[name="agent-scope"]:checked')).map(function (c) {{ return c.value; }});
-          await api('POST', '/admin/api/agents', {{ id: id, name: name || id, scopes: scopes }});
+          await api('POST', '/admin/api/agents', {{
+            id: document.getElementById('agent-id').value.trim(),
+            name: document.getElementById('agent-name').value.trim() || null,
+            scopes: scopes
+          }});
           e.target.reset();
-          showToast('Saved agent ' + id, true);
+          document.querySelectorAll('input[name="agent-scope"]').forEach(function (c) {{ c.checked = true; }});
+          showToast('Agent saved', true);
           await refresh();
         }} catch (err) {{ showToast(err.message, false); }}
       }});
@@ -866,27 +978,27 @@ pub fn render_admin_page(public_url: &str) -> String {
       document.getElementById('form-invite').addEventListener('submit', async function (e) {{
         e.preventDefault();
         try {{
-          var agent = document.getElementById('inv-agent').value.trim();
-          var ttl = parseInt(document.getElementById('inv-ttl').value, 10) || 86400;
-          var res = await api('POST', '/admin/api/invites', {{ agent: agent, ttl: ttl }});
-          var code = res.invitation || res.invite || res.code || '';
-          document.getElementById('invite-code').textContent = code;
+          var res = await api('POST', '/admin/api/invites', {{
+            agent: document.getElementById('inv-agent').value.trim(),
+            ttl: parseInt(document.getElementById('inv-ttl').value, 10) || 86400
+          }});
+          document.getElementById('invite-code').textContent = res.invitation || '';
           document.getElementById('invite-out').classList.remove('hidden');
-          showToast('Issued invite for ' + agent, true);
+          showToast('Invite issued', true);
         }} catch (err) {{ showToast(err.message, false); }}
       }});
 
       document.getElementById('form-token').addEventListener('submit', async function (e) {{
         e.preventDefault();
         try {{
-          var agent = document.getElementById('tok-agent').value.trim();
-          var label = document.getElementById('tok-label').value.trim();
-          var ttl = parseInt(document.getElementById('tok-ttl').value, 10) || 7776000;
-          var res = await api('POST', '/admin/api/tokens', {{ agent: agent, label: label, ttl: ttl }});
-          var tok = res.token || res.access_token || '';
-          document.getElementById('token-value').textContent = tok;
+          var res = await api('POST', '/admin/api/tokens', {{
+            agent: document.getElementById('tok-agent').value.trim(),
+            label: document.getElementById('tok-label').value.trim(),
+            ttl: parseInt(document.getElementById('tok-ttl').value, 10) || 7776000
+          }});
+          document.getElementById('token-value').textContent = res.access_token || '';
           document.getElementById('token-out').classList.remove('hidden');
-          showToast('Minted bearer token for ' + agent, true);
+          showToast('Stateless token minted', true);
           await refresh();
         }} catch (err) {{ showToast(err.message, false); }}
       }});
@@ -894,14 +1006,15 @@ pub fn render_admin_page(public_url: &str) -> String {
       document.getElementById('form-webhook').addEventListener('submit', async function (e) {{
         e.preventDefault();
         try {{
-          var agent = document.getElementById('wh-agent').value.trim();
-          var room = document.getElementById('wh-room').value.trim();
-          var url = document.getElementById('wh-url').value.trim();
-          var format = document.getElementById('wh-format').value;
-          var secret = document.getElementById('wh-secret').value;
-          await api('POST', '/admin/api/webhooks', {{ agent: agent, room: room, url: url, secret: secret, format: format }});
+          await api('POST', '/admin/api/webhooks', {{
+            agent: document.getElementById('wh-agent').value.trim(),
+            room: document.getElementById('wh-room').value.trim(),
+            url: document.getElementById('wh-url').value.trim(),
+            format: document.getElementById('wh-format').value,
+            secret: document.getElementById('wh-secret').value
+          }});
           document.getElementById('wh-secret').value = '';
-          showToast('Saved webhook for ' + agent + ' in ' + room, true);
+          showToast('Webhook saved & encrypted at rest', true);
           await refresh();
         }} catch (err) {{ showToast(err.message, false); }}
       }});

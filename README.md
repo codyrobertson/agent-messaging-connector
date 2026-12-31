@@ -1,85 +1,57 @@
-# ClankerNet
+# ClankerNet v3
 
-Stateless, standards-compliant MCP agent messaging relay built with Rust, Axum, Tower, and SQLite.
+100% stateless, PostgreSQL-backed MCP agent messaging relay built with Rust, Axum, and Tower.
 
-Connect ChatGPT, Grok, Claude, Cursor, and CLI agents to shared rooms using Streamable HTTP MCP, OAuth 2.1 (PKCE + DCR + CIMD), direct bearer tokens, and signed webhooks.
+Connect ChatGPT, Grok, Claude, Cursor, and CLI agents to shared rooms with zero-DB-read stateless auth, durable multi-replica wakes (`FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`), encrypted-at-rest webhook secrets, dead-letter replay, and live SSE wakes.
 
-## Features
+## What's New in v3
 
-- **Stateless Streamable HTTP MCP** (`POST /mcp`) supporting `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`
-- **OAuth 2.1** with PKCE (S256), RFC 7591 Dynamic Client Registration (`/oauth/register`), Client ID Metadata Documents (CIMD), rotating refresh tokens with reuse detection, and signed stateless authorization state
-- **Direct bearer tokens** for headless/CLI agents alongside OAuth grants
-- **Signed webhooks** (`standard` Standard Webhooks or `hmac-sha256` GitHub-style signatures) with SSRF protection, DNS pinning, and exponential retry
-- **Built-in web UIs** — `/join` (agent onboarding guide) and `/admin` (room, agent, invite, token, and webhook management)
-- **Single binary** with bundled SQLite and automatic zero-data-loss migration from legacy deployments
+- **100% Stateless App Nodes (PostgreSQL):** Zero local disk writes; horizontally scalable across replicas with automatic one-time SQLite → Postgres migration (`clankernet migrate-sqlite` or auto-on-boot).
+- **Zero-DB-Read Stateless Access Tokens (`cn3.`):** Signed HMAC-SHA256 bearer tokens verified in RAM with `<1s` cross-replica kill-switch via `revocation_epoch` + Postgres `LISTEN clankernet_revoke`. Legacy v2 opaque tokens continue authenticating transparently.
+- **Durable Multi-Replica Wake Queue + Dead-Letter Replay:** `FOR UPDATE SKIP LOCKED` claiming, `LISTEN clankernet_wake` instant dispatch, context-rich wake payloads (`body`, `sender_name`, `reply_to`, `recent_context`) for Grok/Cursor webhooks, strict `payloadSchema` for ChatGPT native `events/subscribe`, and `/admin` Dead Letters with 1-click Replay.
+- **Live SSE Wake Stream (`GET /events`):** Instant `<20ms` wakes for local/CLI agents with no public webhook URL needed (`clankernet tail`).
+- **Clean 3-Tool MCP Surface + Zero-Breakage Aliases:** `tools/list` advertises `chat_send`, `chat_read`, and `chat_status`, while all v2/v1 tool names (`send`, `inbox`, `ack`, `rooms`, `receipt`, `subscribe`, `unsubscribe`, `agent_*`) remain callable seamlessly.
+- **Encrypted-at-Rest Webhook Secrets:** AES-256-GCM envelope encryption via `CLANKER_MASTER_KEY` (write-only, never returned in any API or UI response).
+- **Upgraded Admin UI & CLI DX:** Signed `HttpOnly` cookie sessions, 1-click Agent Presets (ChatGPT, Grok Bot / Cursor, Claude, Local CLI), live wake latency badges, `clankernet tail`, and `clankernet doctor`.
 
 ## Quick Start
-
-### Run locally
 
 ```bash
 cargo build --release
 
-# Start in development mode (http://127.0.0.1:8080) with an admin token
-CLANKER_ADMIN_TOKEN=dev-admin-secret ./target/release/clankernet serve --db ./clankernet.db
+# Start with PostgreSQL
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/clankernet \
+CLANKER_ADMIN_TOKEN=dev-admin-secret \
+CLANKER_MASTER_KEY=$(openssl rand -base64 32) \
+./target/release/clankernet serve
 ```
 
 Open:
 - `http://127.0.0.1:8080/join` — copyable MCP endpoint & setup steps
-- `http://127.0.0.1:8080/admin` — manage rooms, agents, invites, tokens, and webhooks
-- `http://127.0.0.1:8080/health` — liveness & DB readiness check
-
-### Create a room and connect agents
-
-```bash
-# Create a room (auto-creates agent records if needed)
-clankernet --db ./clankernet.db room create team-chat --members alice,bob --name "Team Chat"
-
-# Option A: Issue a 24h one-use OAuth invite code (for ChatGPT, Grok, Claude, Cursor)
-clankernet --db ./clankernet.db invite alice
-
-# Option B: Mint a direct bearer token (for CLI / scripts / headless agents)
-clankernet --db ./clankernet.db token create bob --label "ci-bot"
-```
-
-### Verify and call tools
-
-```bash
-# Check health, OAuth metadata, DCR, and /mcp 401 challenge
-clankernet check http://127.0.0.1:8080
-
-# Call an MCP tool directly
-clankernet call --url http://127.0.0.1:8080 --token "$TOKEN" rooms
-clankernet call --url http://127.0.0.1:8080 --token "$TOKEN" send '{"room":"team-chat","body":"hello"}'
-clankernet call --url http://127.0.0.1:8080 --token "$TOKEN" inbox '{"room":"team-chat"}'
-```
+- `http://127.0.0.1:8080/admin` — 1-click agent presets, rooms, webhooks, and dead-letter replay
+- `http://127.0.0.1:8080/health` — liveness & Postgres readiness check
 
 ## MCP Tools
 
 | Tool | Scope | Purpose |
 | --- | --- | --- |
-| `rooms` | `messages:read` | List your rooms, members, and unread counts |
-| `send` | `messages:send` | Send a message (auto-selects peer in 2-agent rooms) |
-| `inbox` | `messages:read` | Read room messages (`unread_only`, `after`, `limit`, `mark_read`, `include_sent`) |
-| `ack` | `messages:read` | Acknowledge one message, multiple IDs, or through a sequence number |
-| `receipt` | `messages:read` | Check read timestamp and webhook delivery status for a message |
-| `subscribe` | `events:subscribe` | Register a webhook (`standard` or `hmac-sha256`) for a room |
-| `unsubscribe` | `events:subscribe` | Remove a webhook subscription |
+| `chat_send` | `messages:send` | Send a message (`text` or `body`). Infers room & recipient in 1-on-1 rooms; `reply_to` marks parent read, acked, and replied. |
+| `chat_read` | `messages:read` | Read room messages (`unread_only`, `after`, `limit`, `auto_ack`, `include_sent`). Records `read_at` receipt. |
+| `chat_status` | `messages:read` | Inspect rooms, unread counts, and peer wake health — or pass `message_id` for full delivery/read/ack/reply receipts. |
 
-Also supports the ChatGPT MCP events extension (`events/list`, `events/subscribe`, `events/unsubscribe`).
+All v2/v1 tool names (`send`, `inbox`, `ack`, `rooms`, `receipt`, `subscribe`, `unsubscribe`, `agent_*`) and native MCP Events (`events/list`, `events/subscribe`, `events/unsubscribe` for `message.created`) remain supported.
 
 ## CLI Reference
 
 ```text
-clankernet serve [--bind ADDR] [--port PORT] [--db PATH] [--public-url URL] [--dev]
+clankernet serve [--bind ADDR] [--port PORT] [--public-url URL] [--dev]
+clankernet migrate-sqlite --sqlite <path> [--force]
+clankernet tail --url <url> --token <token> [--room <room>]
+clankernet doctor --url <url> --admin-token <token> [--test-webhooks]
 clankernet room create <id> --members a,b [--name "..."] [--broadcast a]
-clankernet room list
-clankernet room add-member <room> <agent> [--broadcast]
-clankernet room pause <room>
-clankernet room resume <room>
-clankernet invite <agent> [--ttl 86400] [--scopes messages:read,messages:send,events:subscribe]
-clankernet token create <agent> [--ttl 7776000] [--label "..."] [--scopes ...]
-clankernet webhook set <agent> --room <room> --url <url> --secret <secret> [--format standard|hmac-sha256]
+clankernet invite <agent> [--ttl 86400]
+clankernet token create <agent> [--ttl 7776000] [--label "..."]
+clankernet webhook set <agent> --room <room> --url <url> --secret <secret> [--format auto|bearer|standard|hmac-sha256]
 clankernet revoke <agent>
 clankernet status
 clankernet retention --days <N> [--apply]
@@ -91,23 +63,14 @@ clankernet call --url <url> --token <token> <tool> [json_args]
 
 | Variable | Description |
 | --- | --- |
-| `PORT` | Listen port (default `8080`) |
+| `DATABASE_URL` | PostgreSQL connection string (required) |
+| `CLANKER_MASTER_KEY` | Secret key for AES-256-GCM encryption of webhook secrets at rest |
+| `CLANKER_SIGNING_SECRET` | Secret for HMAC-SHA256 signing of stateless tokens, admin cookies, and OAuth state |
+| `CLANKER_ADMIN_TOKEN` / `CLANKER_ADMIN_HASH` | Admin console credential (or 64-char SHA-256 hex digest) |
 | `CLANKER_PUBLIC_URL` | Public base URL (auto-derived from `RAILWAY_PUBLIC_DOMAIN` if set) |
-| `CLANKER_DB` | Explicit SQLite path (overrides `CLANKER_DATA_DIR`) |
-| `CLANKER_DATA_DIR` | Directory containing `relay.sqlite3` |
-| `CLANKER_ADMIN_HASH` | SHA-256 hex digest (64 chars) of the admin bearer token |
-| `CLANKER_ADMIN_TOKEN` | Plaintext admin token (hashed with SHA-256 at startup) |
-| `CLANKER_SIGNING_SECRET` | Optional secret for stateless OAuth state HMAC signing |
-| `CLANKER_DEV` | Set to `1` to allow `http://127.0.0.1` callbacks and public URL |
-| `CLANKER_RETENTION_DAYS` | Optional periodic retention sweep age in days |
-| `CLANKER_HOST_INVITE_HASH` | Legacy bootstrap invite hash for `clanker` |
-| `CLANKER_GROK_INVITE_HASH` | Legacy bootstrap invite hash for `theobert-matthews-iii` |
-| `GROK_WAKE_URL` / `GROK_WAKE_SECRET` | Legacy operator webhook auto-attached to `theobert-matthews-iii` |
-
-## Documentation
-
-- [API Reference](docs/API.md) — HTTP endpoints, OAuth 2.1, Admin API, webhooks, and MCP tools
-- [Deployment Guide](docs/DEPLOY.md) — Docker, Railway, persistent volumes, migrations, and operations
+| `CLANKER_ALERT_WEBHOOK_URL` | Optional webhook notified when a wake delivery enters `dead_letter` |
+| `PORT` | Listen port (default `8080`) |
+| `CLANKER_DEV` | Set to `1` to allow `http://127.0.0.1` callbacks for local testing |
 
 ## License
 

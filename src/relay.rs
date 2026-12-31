@@ -1,18 +1,24 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use sqlx::{PgPool, Row};
+use tokio::sync::{broadcast, Notify};
 
-use crate::crypto::{canonical_json, constant_time_eq, fresh_token, now_secs, sha256_hex, validate_id};
-use crate::db::{self, DbPool};
+use crate::crypto::{
+    canonical_json, constant_time_eq, decrypt_secret, encrypt_secret, fresh_token,
+    issue_admin_session_cookie, issue_stateless_access_token, now_secs, sha256_hex, validate_id,
+    verify_admin_session_cookie, verify_stateless_access_token, SignedAccessClaims,
+};
+use crate::migrate;
+use crate::pg;
 use crate::types::{
-    AckResult, AgentRecord, ApiError, AuthGrant, DeliveryStatus, InboxResult, MemberSummary,
-    MessageItem, OAuthClient, PendingDelivery, ReceiptResult, RoomRecord, RoomView, SendResult,
-    SentMessageRef, ServerConfig, SubscriptionResult, ACCESS_TOKEN_TTL, AUTH_CODE_TTL,
+    AckResult, AgentRecord, ApiError, AuthGrant, ContextMessage, DeadLetterItem, DeliveryStatus,
+    InboxResult, MemberSummary, MessageItem, OAuthClient, PeerWakeHealth, PendingDelivery,
+    ReceiptResult, RoomRecord, RoomView, SendResult, SentMessageRef, ServerConfig,
+    SubscriptionResult, WakeEvent, ACCESS_TOKEN_TTL, ADMIN_SESSION_TTL, AUTH_CODE_TTL,
     DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL, MAX_BODY_BYTES, MAX_SUBSCRIPTIONS_PER_AGENT,
     RATE_LIMIT_MSGS_PER_MIN, REFRESH_TOKEN_TTL, SCOPES,
 };
@@ -24,16 +30,22 @@ const ROTATING_KEY_GRACE_SECS: f64 = 3_600.0; // 1 hour
 const DELIVERY_LEASE_SECS: f64 = 30.0;
 const DELIVERY_MAX_ATTEMPTS: i64 = 5;
 const RETRY_DELAYS_SECS: [f64; 5] = [1.0, 3.0, 10.0, 30.0, 60.0];
+const SSE_CHANNEL_CAPACITY: usize = 512;
 
 struct RelayInner {
     public_url: String,
-    db_path: PathBuf,
-    pool: DbPool,
+    database_url: String,
+    pool: PgPool,
     egress_client: reqwest::Client,
     development: bool,
     admin_hash: Option<String>,
     signing_key: Vec<u8>,
+    master_key: [u8; 32],
+    alert_webhook_url: Option<String>,
     wake_notify: Arc<Notify>,
+    sse_tx: broadcast::Sender<WakeEvent>,
+    revocation_epochs: RwLock<HashMap<String, i64>>,
+    revoked_grants: RwLock<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -51,9 +63,28 @@ struct OperatorWebhookConfig {
 }
 
 impl Relay {
-    pub fn open(config: ServerConfig) -> Result<Self, ApiError> {
-        let signing_key = db::init_and_migrate(&config.db_path, config.signing_secret.as_deref())?;
-        let pool = DbPool::open(&config.db_path)?;
+    pub async fn open(config: ServerConfig) -> Result<Self, ApiError> {
+        let pool = pg::connect_and_init(&config.database_url).await?;
+        let signing_key = pg::resolve_signing_key(&pool, config.signing_secret.as_deref()).await?;
+        let master_key =
+            pg::resolve_master_key(&pool, config.master_key.as_deref(), &signing_key).await?;
+
+        if let Some(ref sqlite_path) = config.sqlite_path {
+            if sqlite_path.exists() {
+                if let Err(err) =
+                    migrate::migrate_sqlite_to_postgres(sqlite_path, &pool, &master_key, false)
+                        .await
+                {
+                    tracing::error!(
+                        error = %err,
+                        path = %sqlite_path.display(),
+                        "automatic SQLite -> Postgres migration failed"
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
         let egress_client = webhooks::build_egress_client(config.development)?;
         let public_url = config.public_url.trim_end_matches('/').to_string();
         let admin_hash = config
@@ -61,23 +92,50 @@ impl Relay {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let alert_webhook_url = config
+            .alert_webhook_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        Ok(Self {
+        let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+
+        let relay = Self {
             inner: Arc::new(RelayInner {
                 public_url,
-                db_path: config.db_path,
+                database_url: config.database_url,
                 pool,
                 egress_client,
                 development: config.development,
                 admin_hash,
                 signing_key,
+                master_key,
+                alert_webhook_url,
                 wake_notify: Arc::new(Notify::new()),
+                sse_tx,
+                revocation_epochs: RwLock::new(HashMap::new()),
+                revoked_grants: RwLock::new(HashSet::new()),
             }),
-        })
+        };
+
+        relay.refresh_revocation_cache().await?;
+        Ok(relay)
     }
 
     pub fn public_url(&self) -> &str {
         &self.inner.public_url
+    }
+
+    pub fn resource_url(&self) -> String {
+        format!("{}/mcp", self.inner.public_url.trim_end_matches('/'))
+    }
+
+    pub fn database_url(&self) -> &str {
+        &self.inner.database_url
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.inner.pool
     }
 
     pub fn development(&self) -> bool {
@@ -88,16 +146,28 @@ impl Relay {
         &self.inner.signing_key
     }
 
+    pub fn master_key(&self) -> &[u8; 32] {
+        &self.inner.master_key
+    }
+
+    pub fn alert_webhook_url(&self) -> Option<&str> {
+        self.inner.alert_webhook_url.as_deref()
+    }
+
     pub fn wake_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.inner.wake_notify)
     }
 
-    pub fn egress_client(&self) -> &reqwest::Client {
-        &self.inner.egress_client
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<WakeEvent> {
+        self.inner.sse_tx.subscribe()
     }
 
-    pub fn db(&self) -> Result<Connection, ApiError> {
-        db::open_conn(&self.inner.db_path)
+    pub fn publish_sse(&self, event: WakeEvent) {
+        let _ = self.inner.sse_tx.send(event);
+    }
+
+    pub fn egress_client(&self) -> &reqwest::Client {
+        &self.inner.egress_client
     }
 
     pub fn has_admin(&self) -> bool {
@@ -106,7 +176,10 @@ impl Relay {
 
     pub fn verify_admin(&self, token: &str) -> Result<(), ApiError> {
         let Some(expected) = self.inner.admin_hash.as_deref() else {
-            return Err(ApiError::not_found("admin_disabled", "admin interface is disabled"));
+            return Err(ApiError::not_found(
+                "admin_disabled",
+                "admin interface is disabled",
+            ));
         };
         let actual = sha256_hex(token.trim());
         if !constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
@@ -115,18 +188,109 @@ impl Relay {
         Ok(())
     }
 
-    pub fn health_check(&self) -> Result<(), ApiError> {
-        let conn = self.inner.pool.read()?;
-        let mut stmt = conn.prepare_cached("SELECT 1")?;
-        let _: i64 = stmt.query_row([], |r| r.get(0))?;
+    pub fn issue_admin_cookie(&self) -> Result<String, ApiError> {
+        issue_admin_session_cookie(&self.inner.signing_key, ADMIN_SESSION_TTL)
+    }
+
+    pub fn verify_admin_cookie(&self, cookie_val: &str) -> bool {
+        if !self.has_admin() {
+            return false;
+        }
+        verify_admin_session_cookie(&self.inner.signing_key, cookie_val)
+    }
+
+    pub async fn health_check(&self) -> Result<(), ApiError> {
+        let _: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.inner.pool)
+            .await?;
         Ok(())
+    }
+
+    /// Loads all agent `revocation_epoch` values and revoked grant IDs into RAM so stateless
+    /// `cn3.` access tokens authenticate with zero database reads while honoring instant revocation.
+    pub async fn refresh_revocation_cache(&self) -> Result<(), ApiError> {
+        let agent_rows = sqlx::query("SELECT id, revocation_epoch FROM agents")
+            .fetch_all(&self.inner.pool)
+            .await?;
+        {
+            let mut map = self
+                .inner
+                .revocation_epochs
+                .write()
+                .map_err(|_| ApiError::internal("revocation cache poisoned"))?;
+            map.clear();
+            for row in agent_rows {
+                let id: String = row.get(0);
+                let epoch: i64 = row.get(1);
+                map.insert(id, epoch);
+            }
+        }
+
+        let revoked_rows: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM grants WHERE revoked = TRUE")
+                .fetch_all(&self.inner.pool)
+                .await?;
+        {
+            let mut set = self
+                .inner
+                .revoked_grants
+                .write()
+                .map_err(|_| ApiError::internal("revoked grants cache poisoned"))?;
+            set.clear();
+            for gid in revoked_rows {
+                set.insert(gid);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_revocation_notification(&self, payload: &str) {
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            if let (Some(agent), Some(epoch)) = (
+                val.get("agent").and_then(Value::as_str),
+                val.get("epoch").and_then(Value::as_i64),
+            ) {
+                if let Ok(mut map) = self.inner.revocation_epochs.write() {
+                    let cur = map.entry(agent.to_string()).or_insert(1);
+                    if epoch > *cur {
+                        *cur = epoch;
+                    }
+                }
+            }
+            if let Some(grant_id) = val.get("grant_id").and_then(Value::as_str) {
+                if let Ok(mut set) = self.inner.revoked_grants.write() {
+                    set.insert(grant_id.to_string());
+                }
+            }
+        }
+    }
+
+    async fn record_audit(&self, actor: &str, action: &str, target: &str, detail: Option<Value>) {
+        let _ = sqlx::query(
+            "INSERT INTO audit_log(ts, actor, action, target, detail) VALUES($1, $2, $3, $4, $5)",
+        )
+        .bind(now_secs())
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(detail)
+        .execute(&self.inner.pool)
+        .await;
+    }
+
+    async fn notify_channel(&self, channel: &str, payload: &str) {
+        let _ = sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(channel)
+            .bind(payload)
+            .execute(&self.inner.pool)
+            .await;
     }
 
     // -------------------------------------------------------------------------
     // Agent / Room / OAuth Client CRUD
     // -------------------------------------------------------------------------
 
-    pub fn upsert_agent(
+    pub async fn upsert_agent(
         &self,
         id: &str,
         name: Option<&str>,
@@ -134,19 +298,21 @@ impl Relay {
         callback_origins: Option<Vec<String>>,
     ) -> Result<AgentRecord, ApiError> {
         validate_id(id, "agent id")?;
-        let conn = self.db()?;
         let now = now_secs();
 
-        let existing: Option<(String, String, String, f64)> = conn
-            .query_row(
-                "SELECT name, scopes, callback_origins, created FROM agents WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
+        let existing = sqlx::query(
+            "SELECT name, scopes, callback_origins, created FROM agents WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
         let (final_name, final_scopes, final_origins, created) = match existing {
-            Some((old_name, old_scopes, old_origins, old_created)) => {
+            Some(row) => {
+                let old_name: String = row.get(0);
+                let old_scopes: Value = row.get(1);
+                let old_origins: Value = row.get(2);
+                let old_created: f64 = row.get(3);
                 let n = name
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -154,11 +320,11 @@ impl Relay {
                     .unwrap_or(old_name);
                 let sc = match scopes {
                     Some(s) => normalize_scopes(Some(s))?,
-                    None => parse_string_vec(&old_scopes),
+                    None => value_to_string_vec(&old_scopes),
                 };
                 let orig = match callback_origins {
                     Some(o) => o,
-                    None => parse_string_vec(&old_origins),
+                    None => value_to_string_vec(&old_origins),
                 };
                 (n, sc, orig, old_created)
             }
@@ -174,18 +340,22 @@ impl Relay {
             }
         };
 
-        conn.execute(
-            "INSERT INTO agents(id, name, scopes, callback_origins, created) \
-             VALUES(?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, scopes=excluded.scopes, callback_origins=excluded.callback_origins",
-            params![
-                id,
-                final_name,
-                serde_json::to_string(&final_scopes).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&final_origins).unwrap_or_else(|_| "[]".into()),
-                created
-            ],
-        )?;
+        sqlx::query(
+            "INSERT INTO agents(id, name, scopes, callback_origins, revocation_epoch, created) \
+             VALUES($1, $2, $3, $4, 1, $5) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, scopes = excluded.scopes, callback_origins = excluded.callback_origins",
+        )
+        .bind(id)
+        .bind(&final_name)
+        .bind(json!(&final_scopes))
+        .bind(json!(&final_origins))
+        .bind(created)
+        .execute(&self.inner.pool)
+        .await?;
+
+        if let Ok(mut map) = self.inner.revocation_epochs.write() {
+            map.entry(id.to_string()).or_insert(1);
+        }
 
         Ok(AgentRecord {
             id: id.to_string(),
@@ -196,7 +366,7 @@ impl Relay {
         })
     }
 
-    pub fn create_room(
+    pub async fn create_room(
         &self,
         id: &str,
         name: Option<&str>,
@@ -222,8 +392,7 @@ impl Relay {
             }
         }
 
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.inner.pool.begin().await?;
         let now = now_secs();
         let display_name = name
             .map(str::trim)
@@ -231,175 +400,313 @@ impl Relay {
             .unwrap_or(id)
             .to_string();
 
-        tx.execute(
-            "INSERT INTO rooms(id, name, paused, created) VALUES(?1, ?2, 0, ?3) \
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name",
-            params![id, display_name, now],
-        )?;
+        sqlx::query(
+            "INSERT INTO rooms(id, name, paused, created) VALUES($1, $2, FALSE, $3) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        )
+        .bind(id)
+        .bind(&display_name)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
 
-        let all_scopes_json = serde_json::to_string(&SCOPES).unwrap_or_else(|_| "[]".into());
+        let all_scopes = json!(SCOPES);
         for m in members {
-            tx.execute(
-                "INSERT OR IGNORE INTO agents(id, name, scopes, callback_origins, created) \
-                 VALUES(?1, ?1, ?2, '[]', ?3)",
-                params![m, all_scopes_json, now],
-            )?;
-            let can_b = if broadcast_senders.contains(m) { 1i64 } else { 0i64 };
-            tx.execute(
-                "INSERT INTO room_members(room_id, agent_id, can_broadcast) VALUES(?1, ?2, ?3) \
-                 ON CONFLICT(room_id, agent_id) DO UPDATE SET can_broadcast=excluded.can_broadcast",
-                params![id, m, can_b],
-            )?;
+            sqlx::query(
+                "INSERT INTO agents(id, name, scopes, callback_origins, revocation_epoch, created) \
+                 VALUES($1, $1, $2, '[]'::jsonb, 1, $3) ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(m)
+            .bind(&all_scopes)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            let can_b = broadcast_senders.contains(m);
+            sqlx::query(
+                "INSERT INTO room_members(room_id, agent_id, can_broadcast) VALUES($1, $2, $3) \
+                 ON CONFLICT(room_id, agent_id) DO UPDATE SET can_broadcast = excluded.can_broadcast",
+            )
+            .bind(id)
+            .bind(m)
+            .bind(can_b)
+            .execute(&mut *tx)
+            .await?;
         }
 
-        let (paused_int, created): (i64, f64) = tx.query_row(
-            "SELECT paused, created FROM rooms WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        tx.commit()?;
+        let row = sqlx::query("SELECT paused, created FROM rooms WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let paused: bool = row.get(0);
+        let created: f64 = row.get(1);
+        tx.commit().await?;
+
+        if let Ok(mut map) = self.inner.revocation_epochs.write() {
+            for m in members {
+                map.entry(m.clone()).or_insert(1);
+            }
+        }
 
         Ok(RoomRecord {
             id: id.to_string(),
             name: display_name,
-            paused: paused_int != 0,
+            paused,
             created,
         })
     }
 
-    pub fn add_member(&self, room_id: &str, agent_id: &str, can_broadcast: bool) -> Result<(), ApiError> {
+    pub async fn add_member(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        can_broadcast: bool,
+    ) -> Result<(), ApiError> {
         validate_id(room_id, "room id")?;
         validate_id(agent_id, "agent id")?;
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let room_exists: Option<i64> = tx
-            .query_row("SELECT 1 FROM rooms WHERE id = ?1", params![room_id], |r| r.get(0))
-            .optional()?;
-        if room_exists.is_none() {
-            return Err(ApiError::not_found("room_not_found", format!("room '{room_id}' does not exist")));
+        let mut tx = self.inner.pool.begin().await?;
+        let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM rooms WHERE id = $1")
+            .bind(room_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(ApiError::not_found(
+                "room_not_found",
+                format!("room '{room_id}' does not exist"),
+            ));
         }
 
         let now = now_secs();
-        let all_scopes_json = serde_json::to_string(&SCOPES).unwrap_or_else(|_| "[]".into());
-        tx.execute(
-            "INSERT OR IGNORE INTO agents(id, name, scopes, callback_origins, created) \
-             VALUES(?1, ?1, ?2, '[]', ?3)",
-            params![agent_id, all_scopes_json, now],
-        )?;
-        tx.execute(
-            "INSERT INTO room_members(room_id, agent_id, can_broadcast) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(room_id, agent_id) DO UPDATE SET can_broadcast=excluded.can_broadcast",
-            params![room_id, agent_id, if can_broadcast { 1i64 } else { 0i64 }],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
+        sqlx::query(
+            "INSERT INTO agents(id, name, scopes, callback_origins, revocation_epoch, created) \
+             VALUES($1, $1, $2, '[]'::jsonb, 1, $3) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(agent_id)
+        .bind(json!(SCOPES))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
 
-    pub fn remove_member(&self, room_id: &str, agent_id: &str) -> Result<(), ApiError> {
-        let conn = self.db()?;
-        conn.execute(
-            "DELETE FROM room_members WHERE room_id = ?1 AND agent_id = ?2",
-            params![room_id, agent_id],
-        )?;
-        Ok(())
-    }
+        sqlx::query(
+            "INSERT INTO room_members(room_id, agent_id, can_broadcast) VALUES($1, $2, $3) \
+             ON CONFLICT(room_id, agent_id) DO UPDATE SET can_broadcast = excluded.can_broadcast",
+        )
+        .bind(room_id)
+        .bind(agent_id)
+        .bind(can_broadcast)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
-    pub fn set_paused(&self, room_id: &str, paused: bool) -> Result<(), ApiError> {
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let changed = tx.execute(
-                "UPDATE rooms SET paused = ?1 WHERE id = ?2",
-                params![if paused { 1i64 } else { 0i64 }, room_id],
-            )?;
-            if changed == 0 {
-                return Err(ApiError::not_found(
-                    "room_not_found",
-                    format!("room '{room_id}' does not exist"),
-                ));
-            }
-            if paused {
-                tx.execute(
-                    "INSERT OR IGNORE INTO paused_rooms(room) VALUES(?1)",
-                    params![room_id],
-                )?;
-            } else {
-                tx.execute("DELETE FROM paused_rooms WHERE room = ?1", params![room_id])?;
-            }
-            tx.commit()?;
-            Ok(())
-        })?;
-        if !paused {
-            self.inner.wake_notify.notify_one();
+        if let Ok(mut map) = self.inner.revocation_epochs.write() {
+            map.entry(agent_id.to_string()).or_insert(1);
         }
         Ok(())
     }
 
-    pub fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClient>, ApiError> {
-        let conn = self.inner.pool.read()?;
-        let mut stmt = conn.prepare_cached(
+    pub async fn remove_member(&self, room_id: &str, agent_id: &str) -> Result<(), ApiError> {
+        sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND agent_id = $2")
+            .bind(room_id)
+            .bind(agent_id)
+            .execute(&self.inner.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_paused(&self, room_id: &str, paused: bool) -> Result<(), ApiError> {
+        let res = sqlx::query("UPDATE rooms SET paused = $1 WHERE id = $2")
+            .bind(paused)
+            .bind(room_id)
+            .execute(&self.inner.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::not_found(
+                "room_not_found",
+                format!("room '{room_id}' does not exist"),
+            ));
+        }
+        if !paused {
+            self.inner.wake_notify.notify_one();
+            self.notify_channel("clankernet_wake", r#"{"kind":"resume"}"#)
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn get_oauth_client(&self, client_id: &str) -> Result<Option<OAuthClient>, ApiError> {
+        let row = sqlx::query(
             "SELECT id, name, kind, redirect_uris, auth_method, secret_hash, created \
-             FROM oauth_clients WHERE id = ?1",
-        )?;
-        let row = stmt
-            .query_row(params![client_id], |r| {
-                Ok(OAuthClient {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    kind: r.get(2)?,
-                    redirect_uris: parse_string_vec(&r.get::<_, String>(3)?),
-                    auth_method: r.get(4)?,
-                    secret_hash: r.get(5)?,
-                    created: r.get(6)?,
-                })
-            })
-            .optional()?;
-        Ok(row)
+             FROM oauth_clients WHERE id = $1",
+        )
+        .bind(client_id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        Ok(row.map(|r| OAuthClient {
+            id: r.get(0),
+            name: r.get(1),
+            kind: r.get(2),
+            redirect_uris: value_to_string_vec(&r.get::<Value, _>(3)),
+            auth_method: r.get(4),
+            secret_hash: r.get(5),
+            created: r.get(6),
+        }))
     }
 
-    pub fn save_oauth_client(&self, client: &OAuthClient) -> Result<(), ApiError> {
-        self.inner.pool.write(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO oauth_clients(id, name, kind, redirect_uris, auth_method, secret_hash, created) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                   name=excluded.name, \
-                   kind=excluded.kind, \
-                   redirect_uris=excluded.redirect_uris, \
-                   auth_method=excluded.auth_method, \
-                   secret_hash=COALESCE(excluded.secret_hash, oauth_clients.secret_hash)",
-            )?;
-            stmt.execute(params![
-                client.id,
-                client.name,
-                client.kind,
-                serde_json::to_string(&client.redirect_uris).unwrap_or_else(|_| "[]".into()),
-                client.auth_method,
-                client.secret_hash,
-                client.created
-            ])?;
-            Ok(())
-        })
+    pub async fn save_oauth_client(&self, client: &OAuthClient) -> Result<(), ApiError> {
+        sqlx::query(
+            "INSERT INTO oauth_clients(id, name, kind, redirect_uris, auth_method, secret_hash, created) \
+             VALUES($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT(id) DO UPDATE SET \
+               name = excluded.name, \
+               kind = excluded.kind, \
+               redirect_uris = excluded.redirect_uris, \
+               auth_method = excluded.auth_method, \
+               secret_hash = COALESCE(excluded.secret_hash, oauth_clients.secret_hash)",
+        )
+        .bind(&client.id)
+        .bind(&client.name)
+        .bind(&client.kind)
+        .bind(json!(&client.redirect_uris))
+        .bind(&client.auth_method)
+        .bind(&client.secret_hash)
+        .bind(client.created)
+        .execute(&self.inner.pool)
+        .await?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
-    // Invites, Direct Tokens & Revocation
+    // 1-Click Agent Onboarding Presets
     // -------------------------------------------------------------------------
 
-    pub fn create_invite(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_agent_preset(
+        &self,
+        preset: &str,
+        agent: &str,
+        name: Option<&str>,
+        room: Option<&str>,
+        webhook_url: Option<&str>,
+        webhook_secret: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        validate_id(agent, "agent id")?;
+        let preset_norm = preset.trim().to_ascii_lowercase();
+        let callback_origins = match preset_norm.as_str() {
+            "chatgpt" => vec!["https://connectors.api.openai.com".to_string()],
+            "grok" | "cursor" | "claude" | "cli" => Vec::new(),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "invalid_preset",
+                    "preset must be 'chatgpt', 'grok', 'claude', or 'cli'",
+                ));
+            }
+        };
+
+        let record = self
+            .upsert_agent(agent, name, None, Some(callback_origins))
+            .await?;
+
+        if let Some(room_id) = room.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_id(room_id, "room id")?;
+            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM rooms WHERE id = $1")
+                .bind(room_id)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+            if exists.is_some() {
+                self.add_member(room_id, agent, false).await?;
+            } else {
+                self.create_room(room_id, None, &[agent.to_string()], &[])
+                    .await?;
+            }
+        }
+
+        let mcp_url = self.resource_url();
+        let mut out = json!({
+            "preset": preset_norm,
+            "agent": record,
+            "mcp_url": mcp_url,
+            "sse_url": format!("{}/events", self.public_url()),
+        });
+
+        if preset_norm == "cli" {
+            let tok = self
+                .create_direct_token(agent, None, DEFAULT_TOKEN_TTL, "cli-preset")
+                .await?;
+            let access = tok["access_token"].as_str().unwrap_or("").to_string();
+            out["access_token"] = Value::String(access.clone());
+            out["grant_id"] = tok["grant_id"].clone();
+            out["expires_in"] = tok["expires_in"].clone();
+            out["setup_steps"] = json!([
+                format!("export CLANKER_TOKEN='{access}'"),
+                format!("clankernet tail --url {} --token \"$CLANKER_TOKEN\"", self.public_url()),
+                format!("clankernet call --url {} --token \"$CLANKER_TOKEN\" chat_status", self.public_url()),
+            ]);
+        } else {
+            let inv = self
+                .create_invite(agent, None, DEFAULT_INVITE_TTL)
+                .await?;
+            let code = inv["invitation"].as_str().unwrap_or("").to_string();
+            out["invitation"] = Value::String(code.clone());
+            out["expires_in"] = inv["expires_in"].clone();
+            out["setup_steps"] = match preset_norm.as_str() {
+                "chatgpt" => json!([
+                    format!("Open ChatGPT -> Settings -> Apps/Connectors -> New MCP Connector."),
+                    format!("Paste MCP URL: {mcp_url} (Authentication: OAuth)."),
+                    format!("Enter one-use invite code when prompted. Native message.created wakes attach automatically."),
+                ]),
+                "grok" | "cursor" => json!([
+                    format!("Add Remote MCP server in Grok Bot / Cursor pointing to {mcp_url}."),
+                    format!("Approve OAuth sign-in using the one-use invite code."),
+                    format!("Attach your Automation wake webhook URL + bearer token (auto-detected)."),
+                ]),
+                _ => json!([
+                    format!("Add {mcp_url} as a Remote MCP server in Claude."),
+                    format!("Complete OAuth sign-in with the one-use invite code."),
+                ]),
+            };
+        }
+
+        if let (Some(room_id), Some(url), Some(sec)) = (
+            room.map(str::trim).filter(|s| !s.is_empty()),
+            webhook_url.map(str::trim).filter(|s| !s.is_empty()),
+            webhook_secret.filter(|s| !s.is_empty()),
+        ) {
+            let wh = self
+                .set_agent_webhook(agent, room_id, url, sec, "auto")
+                .await?;
+            out["webhook"] = wh;
+        }
+
+        self.record_audit("admin", "preset.create", agent, Some(json!({ "preset": preset_norm })))
+            .await;
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Invites, Stateless Direct Tokens & Instant Revocation
+    // -------------------------------------------------------------------------
+
+    pub async fn create_invite(
         &self,
         agent: &str,
         scopes: Option<Vec<String>>,
         ttl: i64,
     ) -> Result<Value, ApiError> {
         validate_id(agent, "agent id")?;
-        let ttl = if ttl <= 0 { DEFAULT_INVITE_TTL } else { ttl.min(30 * 86_400) };
-        let conn = self.db()?;
+        let ttl = if ttl <= 0 {
+            DEFAULT_INVITE_TTL
+        } else {
+            ttl.min(30 * 86_400)
+        };
 
-        let agent_scopes: Option<String> = conn
-            .query_row("SELECT scopes FROM agents WHERE id = ?1", params![agent], |r| r.get(0))
-            .optional()?;
+        let agent_scopes: Option<Value> =
+            sqlx::query_scalar("SELECT scopes FROM agents WHERE id = $1")
+                .bind(agent)
+                .fetch_optional(&self.inner.pool)
+                .await?;
         let allowed_scopes = match agent_scopes {
-            Some(s) => parse_string_vec(&s),
+            Some(v) => value_to_string_vec(&v),
             None => {
                 return Err(ApiError::not_found(
                     "agent_not_found",
@@ -427,16 +734,16 @@ impl Relay {
         let invitation = fresh_token();
         let now = now_secs();
         let expires = now + ttl as f64;
-        conn.execute(
-            "INSERT INTO invites(hash, agent, scopes, expires, created) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![
-                sha256_hex(&invitation),
-                agent,
-                serde_json::to_string(&granted).unwrap_or_else(|_| "[]".into()),
-                expires,
-                now
-            ],
-        )?;
+        sqlx::query(
+            "INSERT INTO invites(hash, agent, scopes, expires, created) VALUES($1, $2, $3, $4, $5)",
+        )
+        .bind(sha256_hex(&invitation))
+        .bind(agent)
+        .bind(json!(&granted))
+        .bind(expires)
+        .bind(now)
+        .execute(&self.inner.pool)
+        .await?;
 
         Ok(json!({
             "invitation": invitation,
@@ -446,7 +753,7 @@ impl Relay {
         }))
     }
 
-    pub fn bootstrap_invite_hash(
+    pub async fn bootstrap_invite_hash(
         &self,
         agent: &str,
         sha256_hash: &str,
@@ -460,55 +767,71 @@ impl Relay {
                 "bootstrap invite hash must be 64 hexadecimal characters (SHA-256)",
             ));
         }
-        let ttl = if ttl <= 0 { DEFAULT_INVITE_TTL } else { ttl.min(30 * 86_400) };
+        let ttl = if ttl <= 0 {
+            DEFAULT_INVITE_TTL
+        } else {
+            ttl.min(30 * 86_400)
+        };
 
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
+        let mut tx = self.inner.pool.begin().await?;
         let meta_key = format!("bootstrap_invite:{agent}");
-        let prev_hash: Option<String> = tx
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![meta_key], |r| r.get(0))
-            .optional()?;
+        let prev_hash: Option<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key = $1")
+                .bind(&meta_key)
+                .fetch_optional(&mut *tx)
+                .await?;
         if prev_hash.as_deref() == Some(hash.as_str()) {
             return Ok(());
         }
 
-        let has_active_grant: bool = tx
-            .query_row(
-                "SELECT 1 FROM grants WHERE agent = ?1 AND revoked = 0 LIMIT 1",
-                params![agent],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some();
-        if has_active_grant {
+        let has_active_grant: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM grants WHERE agent = $1 AND revoked = FALSE LIMIT 1")
+                .bind(agent)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if has_active_grant.is_some() {
             return Ok(());
         }
 
         if let Some(old) = prev_hash {
-            tx.execute("DELETE FROM invites WHERE hash = ?1", params![old])?;
+            sqlx::query("DELETE FROM invites WHERE hash = $1")
+                .bind(old)
+                .execute(&mut *tx)
+                .await?;
         }
 
         let now = now_secs();
-        let all_scopes_json = serde_json::to_string(&SCOPES).unwrap_or_else(|_| "[]".into());
-        let scopes_json: String = tx
-            .query_row("SELECT scopes FROM agents WHERE id = ?1", params![agent], |r| r.get(0))
-            .optional()?
-            .unwrap_or(all_scopes_json);
+        let scopes_val: Value = sqlx::query_scalar("SELECT scopes FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or_else(|| json!(SCOPES));
 
-        tx.execute(
-            "INSERT OR REPLACE INTO invites(hash, agent, scopes, expires, created) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![hash, agent, scopes_json, now + ttl as f64, now],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-            params![meta_key, hash],
-        )?;
-        tx.commit()?;
+        sqlx::query(
+            "INSERT INTO invites(hash, agent, scopes, expires, created) VALUES($1, $2, $3, $4, $5) \
+             ON CONFLICT(hash) DO UPDATE SET agent = excluded.agent, scopes = excluded.scopes, expires = excluded.expires",
+        )
+        .bind(&hash)
+        .bind(agent)
+        .bind(scopes_val)
+        .bind(now + ttl as f64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO meta(key, value) VALUES($1, $2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&meta_key)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    pub fn create_direct_token(
+    pub async fn create_direct_token(
         &self,
         agent: &str,
         scopes: Option<Vec<String>>,
@@ -516,24 +839,30 @@ impl Relay {
         label: &str,
     ) -> Result<Value, ApiError> {
         validate_id(agent, "agent id")?;
-        let ttl = if ttl <= 0 { DEFAULT_TOKEN_TTL } else { ttl.min(365 * 86_400) };
+        let ttl = if ttl <= 0 {
+            DEFAULT_TOKEN_TTL
+        } else {
+            ttl.min(365 * 86_400)
+        };
 
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.inner.pool.begin().await?;
         let now = now_secs();
 
-        let agent_scopes: Option<String> = tx
-            .query_row("SELECT scopes FROM agents WHERE id = ?1", params![agent], |r| r.get(0))
-            .optional()?;
-        let allowed_scopes = match agent_scopes {
-            Some(s) => parse_string_vec(&s),
-            None => {
-                return Err(ApiError::not_found(
-                    "agent_not_found",
-                    format!("agent '{agent}' does not exist"),
-                ));
-            }
+        let row = sqlx::query(
+            "SELECT name, scopes, revocation_epoch FROM agents WHERE id = $1",
+        )
+        .bind(agent)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(ApiError::not_found(
+                "agent_not_found",
+                format!("agent '{agent}' does not exist"),
+            ));
         };
+        let agent_name: String = row.get(0);
+        let allowed_scopes = value_to_string_vec(&row.get::<Value, _>(1));
+        let epoch: i64 = row.get(2);
 
         let granted = match scopes {
             Some(req) if !req.is_empty() => {
@@ -552,22 +881,47 @@ impl Relay {
         };
 
         let grant_id = format!("gr_{}", fresh_token());
-        let access_token = fresh_token();
-        let scopes_json = serde_json::to_string(&granted).unwrap_or_else(|_| "[]".into());
         let clean_label = label.trim().chars().take(128).collect::<String>();
+        let exp = now as i64 + ttl;
 
-        tx.execute(
+        let claims = SignedAccessClaims {
+            v: 3,
+            grant_id: grant_id.clone(),
+            agent: agent.to_string(),
+            agent_name,
+            client: "direct-token".to_string(),
+            kind: "token".to_string(),
+            scopes: granted.clone(),
+            epoch,
+            aud: self.resource_url(),
+            exp,
+        };
+        let access_token = issue_stateless_access_token(&self.inner.signing_key, &claims)?;
+
+        sqlx::query(
             "INSERT INTO grants(id, agent, scopes, client, revoked, kind, label, created) \
-             VALUES(?1, ?2, ?3, 'direct-token', 0, 'token', ?4, ?5)",
-            params![grant_id, agent, scopes_json, clean_label, now],
-        )?;
-        tx.execute(
-            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES(?1, ?2, 'access', ?3, 0)",
-            params![sha256_hex(&access_token), grant_id, now + ttl as f64],
-        )?;
-        tx.commit()?;
+             VALUES($1, $2, $3, 'direct-token', FALSE, 'token', $4, $5)",
+        )
+        .bind(&grant_id)
+        .bind(agent)
+        .bind(json!(&granted))
+        .bind(&clean_label)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
 
-        let _ = self.sync_operator_webhooks();
+        // Store token hash for audit/revocation bookkeeping; hot-path verification uses RAM!
+        sqlx::query(
+            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES($1, $2, 'access', $3, FALSE)",
+        )
+        .bind(sha256_hex(&access_token))
+        .bind(&grant_id)
+        .bind(exp as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let _ = self.sync_operator_webhooks().await;
 
         Ok(json!({
             "access_token": access_token,
@@ -576,98 +930,168 @@ impl Relay {
             "scopes": granted,
             "grant_id": grant_id,
             "expires_in": ttl,
+            "stateless": true,
         }))
     }
 
-    pub fn revoke_agent(&self, agent: &str) -> Result<Value, ApiError> {
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revoked_grants = tx.execute(
-            "UPDATE grants SET revoked = 1 WHERE agent = ?1 AND revoked = 0",
-            params![agent],
-        )?;
-        let deleted_invites = tx.execute("DELETE FROM invites WHERE agent = ?1", params![agent])?;
-        let deleted_codes = tx.execute("DELETE FROM codes WHERE agent = ?1", params![agent])?;
-        tx.execute(
-            "UPDATE subscriptions SET expires = 0, secret = '' WHERE agent = ?1 AND expires > 0",
-            params![agent],
-        )?;
-        tx.execute(
-            "UPDATE tokens SET used = 1 WHERE grant_id IN (SELECT id FROM grants WHERE agent = ?1)",
-            params![agent],
-        )?;
-        tx.commit()?;
+    pub async fn revoke_agent(&self, agent: &str) -> Result<Value, ApiError> {
+        let mut tx = self.inner.pool.begin().await?;
+        let new_epoch: Option<i64> = sqlx::query_scalar(
+            "UPDATE agents SET revocation_epoch = revocation_epoch + 1 WHERE id = $1 RETURNING revocation_epoch",
+        )
+        .bind(agent)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let revoked_grants =
+            sqlx::query("UPDATE grants SET revoked = TRUE WHERE agent = $1 AND revoked = FALSE")
+                .bind(agent)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        let deleted_invites = sqlx::query("DELETE FROM invites WHERE agent = $1")
+            .bind(agent)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let deleted_codes = sqlx::query("DELETE FROM codes WHERE agent = $1")
+            .bind(agent)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        let sub_ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE subscriptions SET expires = 0, secret_enc = '' WHERE agent = $1 AND expires > 0 RETURNING id",
+        )
+        .bind(agent)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !sub_ids.is_empty() {
+            sqlx::query("DELETE FROM rotating_keys WHERE subscription = ANY($1)")
+                .bind(&sub_ids)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE deliveries SET state = 'dead_letter', last_error = 'subscription_revoked' \
+                 WHERE subscription = ANY($1) AND state = 'queued'",
+            )
+            .bind(&sub_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "UPDATE tokens SET used = TRUE WHERE grant_id IN (SELECT id FROM grants WHERE agent = $1)",
+        )
+        .bind(agent)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        if let Some(ep) = new_epoch {
+            let msg = json!({ "agent": agent, "epoch": ep }).to_string();
+            self.apply_revocation_notification(&msg);
+            self.notify_channel("clankernet_revoke", &msg).await;
+        }
+        self.record_audit("admin", "agent.revoke", agent, None).await;
 
         Ok(json!({
             "agent": agent,
             "revoked_grants": revoked_grants,
             "deleted_invites": deleted_invites,
             "deleted_codes": deleted_codes,
+            "revocation_epoch": new_epoch,
         }))
     }
 
-    pub fn revoke_grant(&self, grant_id: &str) -> Result<(), ApiError> {
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = tx.execute(
-            "UPDATE grants SET revoked = 1 WHERE id = ?1",
-            params![grant_id],
-        )?;
-        if updated == 0 {
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), ApiError> {
+        let mut tx = self.inner.pool.begin().await?;
+        let res = sqlx::query("UPDATE grants SET revoked = TRUE WHERE id = $1")
+            .bind(grant_id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
             return Err(ApiError::not_found("grant_not_found", "grant not found"));
         }
-        tx.execute(
-            "UPDATE subscriptions SET expires = 0, secret = '' WHERE grant_id = ?1 AND expires > 0",
-            params![grant_id],
-        )?;
-        tx.execute(
-            "UPDATE tokens SET used = 1 WHERE grant_id = ?1",
-            params![grant_id],
-        )?;
-        tx.commit()?;
+
+        let sub_ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE subscriptions SET expires = 0, secret_enc = '' WHERE grant_id = $1 AND expires > 0 RETURNING id",
+        )
+        .bind(grant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !sub_ids.is_empty() {
+            sqlx::query("DELETE FROM rotating_keys WHERE subscription = ANY($1)")
+                .bind(&sub_ids)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE deliveries SET state = 'dead_letter', last_error = 'grant_revoked' \
+                 WHERE subscription = ANY($1) AND state = 'queued'",
+            )
+            .bind(&sub_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE tokens SET used = TRUE WHERE grant_id = $1")
+            .bind(grant_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let msg = json!({ "grant_id": grant_id }).to_string();
+        self.apply_revocation_notification(&msg);
+        self.notify_channel("clankernet_revoke", &msg).await;
         Ok(())
     }
 
-    pub fn revoke_token(&self, client_id: Option<&str>, token: &str) -> Result<(), ApiError> {
+    pub async fn revoke_token(&self, client_id: Option<&str>, token: &str) -> Result<(), ApiError> {
         if token.is_empty() {
             return Ok(());
         }
-        let hash = sha256_hex(token);
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT t.grant_id, g.client FROM tokens t JOIN grants g ON g.id = t.grant_id WHERE t.hash = ?1",
-                params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
 
-        if let Some((grant_id, owner_client)) = row {
+        // Handle stateless `cn3.` access tokens directly as well as DB tokens.
+        let mut target_grant: Option<(String, String)> = None;
+        if let Some(Ok(claims)) =
+            verify_stateless_access_token(&self.inner.signing_key, token, &self.resource_url())
+        {
+            target_grant = Some((claims.grant_id, claims.client));
+        }
+
+        if target_grant.is_none() {
+            let hash = sha256_hex(token);
+            if let Some(row) = sqlx::query(
+                "SELECT t.grant_id, g.client FROM tokens t JOIN grants g ON g.id = t.grant_id WHERE t.hash = $1",
+            )
+            .bind(hash)
+            .fetch_optional(&self.inner.pool)
+            .await?
+            {
+                target_grant = Some((row.get(0), row.get(1)));
+            }
+        }
+
+        if let Some((grant_id, owner_client)) = target_grant {
             if let Some(cid) = client_id {
                 if !cid.is_empty() && cid != owner_client {
                     // RFC 7009: do not leak or revoke another client's token.
                     return Ok(());
                 }
             }
-            tx.execute(
-                "UPDATE grants SET revoked = 1 WHERE id = ?1",
-                params![grant_id],
-            )?;
-            tx.execute(
-                "UPDATE subscriptions SET expires = 0, secret = '' WHERE grant_id = ?1 AND expires > 0",
-                params![grant_id],
-            )?;
-            tx.execute(
-                "UPDATE tokens SET used = 1 WHERE grant_id = ?1",
-                params![grant_id],
-            )?;
+            let _ = self.revoke_grant(&grant_id).await;
         }
-        tx.commit()?;
         Ok(())
     }
 
-    pub fn authenticate(
+    /// Authenticates an access token.
+    ///
+    /// - **Fast path (0 DB queries!):** `cn3.` stateless HMAC-signed access tokens are verified
+    ///   completely in RAM against the signing key, expiration, audience, in-memory `revocation_epochs`
+    ///   map, and `revoked_grants` set (synchronized across replicas via Postgres `LISTEN clankernet_revoke`).
+    /// - **Compatibility fallback:** Pre-v3 opaque tokens already issued to live agents (Clanker / TB3)
+    ///   continue authenticating transparently against PostgreSQL `tokens JOIN grants`.
+    pub async fn authenticate(
         &self,
         token: &str,
         required_scope: Option<&str>,
@@ -675,57 +1099,92 @@ impl Relay {
         if token.is_empty() {
             return Err(ApiError::unauthorized("invalid_token", "missing bearer token"));
         }
-        let conn = self.inner.pool.read()?;
+
+        // 1. Stateless v3 fast path (0 DB reads)
+        if let Some(verified) =
+            verify_stateless_access_token(&self.inner.signing_key, token, &self.resource_url())
+        {
+            let claims = verified?;
+
+            let revoked_by_epoch = self
+                .inner
+                .revocation_epochs
+                .read()
+                .ok()
+                .and_then(|m| m.get(&claims.agent).copied())
+                .map(|cur_epoch| cur_epoch > claims.epoch)
+                .unwrap_or(false);
+            if revoked_by_epoch {
+                return Err(ApiError::unauthorized(
+                    "invalid_token",
+                    "access token has been revoked",
+                ));
+            }
+
+            let revoked_by_grant = self
+                .inner
+                .revoked_grants
+                .read()
+                .ok()
+                .map(|s| s.contains(&claims.grant_id))
+                .unwrap_or(false);
+            if revoked_by_grant {
+                return Err(ApiError::unauthorized(
+                    "invalid_token",
+                    "access token grant has been revoked",
+                ));
+            }
+
+            if let Some(req) = required_scope {
+                if !claims.scopes.iter().any(|s| s == req) {
+                    return Err(ApiError::forbidden(
+                        "insufficient_scope",
+                        format!("token lacks required scope '{req}'"),
+                    ));
+                }
+            }
+
+            return Ok(AuthGrant {
+                grant_id: claims.grant_id,
+                agent: claims.agent,
+                agent_name: claims.agent_name,
+                scopes: claims.scopes,
+                client: claims.client,
+                kind: claims.kind,
+            });
+        }
+
+        // 2. Legacy v2 opaque token fallback (zero breakage for live migrated sessions!)
         let now = now_secs();
         let hash = sha256_hex(token);
-
-        let mut stmt = conn.prepare_cached(
+        let row = sqlx::query(
             "SELECT g.id, g.agent, a.name, g.scopes, g.client, COALESCE(g.kind, 'oauth'), oc.id \
              FROM tokens t \
              JOIN grants g ON g.id = t.grant_id \
              LEFT JOIN agents a ON a.id = g.agent \
              LEFT JOIN oauth_clients oc ON oc.id = g.client \
-             WHERE t.hash = ?1 AND t.kind = 'access' AND t.expires > ?2 \
-               AND COALESCE(t.used, 0) = 0 AND g.revoked = 0",
-        )?;
-        struct AuthRow {
-            grant_id: String,
-            agent: String,
-            agent_name: Option<String>,
-            scopes_json: String,
-            client: String,
-            kind: String,
-            oauth_client_id: Option<String>,
-        }
-        let row: Option<AuthRow> = stmt
-            .query_row(params![hash, now], |r| {
-                Ok(AuthRow {
-                    grant_id: r.get(0)?,
-                    agent: r.get(1)?,
-                    agent_name: r.get(2)?,
-                    scopes_json: r.get(3)?,
-                    client: r.get(4)?,
-                    kind: r.get(5)?,
-                    oauth_client_id: r.get(6)?,
-                })
-            })
-            .optional()?;
+             WHERE t.hash = $1 AND t.kind = 'access' AND t.expires > $2 \
+               AND t.used = FALSE AND g.revoked = FALSE",
+        )
+        .bind(hash)
+        .bind(now)
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
-        let Some(AuthRow {
-            grant_id,
-            agent,
-            agent_name: agent_name_opt,
-            scopes_json,
-            client,
-            kind,
-            oauth_client_id,
-        }) = row
-        else {
+        let Some(row) = row else {
             return Err(ApiError::unauthorized(
                 "invalid_token",
                 "access token is invalid, expired, or revoked",
             ));
         };
+
+        let grant_id: String = row.get(0);
+        let agent: String = row.get(1);
+        let agent_name_opt: Option<String> = row.get(2);
+        let scopes_val: Value = row.get(3);
+        let client: String = row.get(4);
+        let kind: String = row.get(5);
+        let oauth_client_id: Option<String> = row.get(6);
 
         if kind != "token" && oauth_client_id.is_none() {
             return Err(ApiError::unauthorized(
@@ -734,7 +1193,7 @@ impl Relay {
             ));
         }
 
-        let scopes = parse_string_vec(&scopes_json);
+        let scopes = value_to_string_vec(&scopes_val);
         if let Some(req) = required_scope {
             if !scopes.iter().any(|s| s == req) {
                 return Err(ApiError::forbidden(
@@ -758,7 +1217,7 @@ impl Relay {
     // OAuth DB Helpers
     // -------------------------------------------------------------------------
 
-    pub fn consume_invite_create_code(
+    pub async fn consume_invite_create_code(
         &self,
         invitation: &str,
         requested_scopes: &[String],
@@ -774,34 +1233,34 @@ impl Relay {
 
         let hash = sha256_hex(trimmed);
         let now = now_secs();
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.inner.pool.begin().await?;
 
-        let row: Option<(String, String, f64)> = tx
-            .query_row(
-                "SELECT agent, scopes, expires FROM invites WHERE hash = ?1",
-                params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let row = sqlx::query(
+            "DELETE FROM invites WHERE hash = $1 RETURNING agent, scopes, expires",
+        )
+        .bind(&hash)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-        let Some((agent, invite_scopes_json, expires)) = row else {
+        let Some(row) = row else {
             return Err(ApiError::bad_request(
                 "invalid_invite",
                 "invitation code is invalid or has already been used",
             ));
         };
 
+        let agent: String = row.get(0);
+        let invite_scopes = value_to_string_vec(&row.get::<Value, _>(1));
+        let expires: f64 = row.get(2);
+
         if expires <= now {
-            tx.execute("DELETE FROM invites WHERE hash = ?1", params![hash])?;
-            tx.commit()?;
+            tx.commit().await?;
             return Err(ApiError::bad_request(
                 "invalid_invite",
                 "invitation code has expired; ask the operator for a new one",
             ));
         }
 
-        let invite_scopes = parse_string_vec(&invite_scopes_json);
         let granted_scopes = if requested_scopes.is_empty() {
             invite_scopes.clone()
         } else {
@@ -816,59 +1275,55 @@ impl Relay {
             requested_scopes.to_vec()
         };
 
-        tx.execute("DELETE FROM invites WHERE hash = ?1", params![hash])?;
-
-        // Merge granted_scopes into the stored payload so exchange_auth_code sees them reliably.
-        let final_payload = match serde_json::from_str::<Value>(payload_json) {
-            Ok(Value::Object(mut map)) => {
-                map.insert("scopes".to_string(), json!(granted_scopes));
-                Value::Object(map).to_string()
-            }
-            _ => payload_json.to_string(),
-        };
+        let mut payload_val: Value =
+            serde_json::from_str(payload_json).unwrap_or_else(|_| json!({}));
+        if let Some(map) = payload_val.as_object_mut() {
+            map.insert("scopes".to_string(), json!(granted_scopes));
+        }
 
         let code = fresh_token();
-        tx.execute(
-            "INSERT INTO codes(hash, agent, payload, expires) VALUES(?1, ?2, ?3, ?4)",
-            params![
-                sha256_hex(&code),
-                agent,
-                final_payload,
-                now + AUTH_CODE_TTL as f64
-            ],
-        )?;
-        tx.commit()?;
+        sqlx::query(
+            "INSERT INTO codes(hash, agent, payload, expires) VALUES($1, $2, $3, $4)",
+        )
+        .bind(sha256_hex(&code))
+        .bind(&agent)
+        .bind(payload_val)
+        .bind(now + AUTH_CODE_TTL as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
         Ok((code, agent, granted_scopes))
     }
 
-    pub fn exchange_auth_code(&self, code: &str) -> Result<(String, String), ApiError> {
+    pub async fn exchange_auth_code(&self, code: &str) -> Result<(String, Value), ApiError> {
         if code.is_empty() {
-            return Err(ApiError::bad_request("invalid_grant", "missing authorization code"));
+            return Err(ApiError::bad_request(
+                "invalid_grant",
+                "missing authorization code",
+            ));
         }
         let hash = sha256_hex(code);
         let now = now_secs();
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let row: Option<(String, String, f64)> = tx
-            .query_row(
-                "SELECT agent, payload, expires FROM codes WHERE hash = ?1",
-                params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        // Atomic single-use delete + returning
+        let row = sqlx::query(
+            "DELETE FROM codes WHERE hash = $1 RETURNING agent, payload, expires",
+        )
+        .bind(hash)
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
-        let Some((agent, payload, expires)) = row else {
+        let Some(row) = row else {
             return Err(ApiError::bad_request(
                 "invalid_grant",
                 "authorization code is invalid or already used",
             ));
         };
 
-        // Atomically consume single-use code before checking expiry.
-        tx.execute("DELETE FROM codes WHERE hash = ?1", params![hash])?;
-        tx.commit()?;
+        let agent: String = row.get(0);
+        let payload: Value = row.get(1);
+        let expires: f64 = row.get(2);
 
         if expires <= now {
             return Err(ApiError::bad_request(
@@ -880,7 +1335,7 @@ impl Relay {
         Ok((agent, payload))
     }
 
-    pub fn issue_oauth_tokens(
+    pub async fn issue_oauth_tokens(
         &self,
         agent: &str,
         client_id: &str,
@@ -888,30 +1343,56 @@ impl Relay {
     ) -> Result<Value, ApiError> {
         let now = now_secs();
         let grant_id = format!("gr_{}", fresh_token());
-        let access_token = fresh_token();
         let refresh_token = fresh_token();
-        let scopes_json = serde_json::to_string(scopes).unwrap_or_else(|_| "[]".into());
+        let exp = now as i64 + ACCESS_TOKEN_TTL;
 
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO grants(id, agent, scopes, client, revoked, kind, label, created) \
-                 VALUES(?1, ?2, ?3, ?4, 0, 'oauth', '', ?5)",
-                params![grant_id, agent, scopes_json, client_id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES(?1, ?2, 'access', ?3, 0)",
-                params![sha256_hex(&access_token), grant_id, now + ACCESS_TOKEN_TTL as f64],
-            )?;
-            tx.execute(
-                "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES(?1, ?2, 'refresh', ?3, 0)",
-                params![sha256_hex(&refresh_token), grant_id, now + REFRESH_TOKEN_TTL as f64],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })?;
+        let mut tx = self.inner.pool.begin().await?;
+        let agent_row = sqlx::query("SELECT name, revocation_epoch FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (agent_name, epoch) = match agent_row {
+            Some(r) => (r.get::<String, _>(0), r.get::<i64, _>(1)),
+            None => (agent.to_string(), 1i64),
+        };
 
-        let _ = self.sync_operator_webhooks();
+        let claims = SignedAccessClaims {
+            v: 3,
+            grant_id: grant_id.clone(),
+            agent: agent.to_string(),
+            agent_name,
+            client: client_id.to_string(),
+            kind: "oauth".to_string(),
+            scopes: scopes.to_vec(),
+            epoch,
+            aud: self.resource_url(),
+            exp,
+        };
+        let access_token = issue_stateless_access_token(&self.inner.signing_key, &claims)?;
+
+        sqlx::query(
+            "INSERT INTO grants(id, agent, scopes, client, revoked, kind, label, created) \
+             VALUES($1, $2, $3, $4, FALSE, 'oauth', '', $5)",
+        )
+        .bind(&grant_id)
+        .bind(agent)
+        .bind(json!(scopes))
+        .bind(client_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES($1, $2, 'refresh', $3, FALSE)",
+        )
+        .bind(sha256_hex(&refresh_token))
+        .bind(&grant_id)
+        .bind(now + REFRESH_TOKEN_TTL as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let _ = self.sync_operator_webhooks().await;
 
         Ok(json!({
             "access_token": access_token,
@@ -922,7 +1403,7 @@ impl Relay {
         }))
     }
 
-    pub fn rotate_refresh_token(
+    pub async fn rotate_refresh_token(
         &self,
         refresh_token: &str,
         client_id: &str,
@@ -932,36 +1413,37 @@ impl Relay {
         }
         let hash = sha256_hex(refresh_token);
         let now = now_secs();
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.inner.pool.begin().await?;
 
-        let row: Option<(String, f64, i64, String, String, String, i64)> = tx
-            .query_row(
-                "SELECT t.grant_id, t.expires, COALESCE(t.used, 0), g.agent, g.scopes, g.client, g.revoked \
-                 FROM tokens t \
-                 JOIN grants g ON g.id = t.grant_id \
-                 WHERE t.hash = ?1 AND t.kind = 'refresh'",
-                params![hash],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let row = sqlx::query(
+            "SELECT t.grant_id, t.expires, t.used, g.agent, COALESCE(a.name, g.agent), \
+                    COALESCE(a.revocation_epoch, 1), g.scopes, g.client, g.revoked \
+             FROM tokens t \
+             JOIN grants g ON g.id = t.grant_id \
+             LEFT JOIN agents a ON a.id = g.agent \
+             WHERE t.hash = $1 AND t.kind = 'refresh' \
+             FOR UPDATE OF t",
+        )
+        .bind(&hash)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-        let Some((grant_id, expires, used, _agent, scopes_json, owner_client, revoked)) = row else {
+        let Some(row) = row else {
             return Err(ApiError::bad_request(
                 "invalid_grant",
                 "refresh token is invalid",
             ));
         };
+
+        let grant_id: String = row.get(0);
+        let expires: f64 = row.get(1);
+        let used: bool = row.get(2);
+        let agent: String = row.get(3);
+        let agent_name: String = row.get(4);
+        let epoch: i64 = row.get(5);
+        let scopes = value_to_string_vec(&row.get::<Value, _>(6));
+        let owner_client: String = row.get(7);
+        let revoked: bool = row.get(8);
 
         if owner_client != client_id {
             return Err(ApiError::bad_request(
@@ -970,21 +1452,27 @@ impl Relay {
             ));
         }
 
-        if used != 0 {
-            // Replay detection: revoke the entire grant family and commit the revocation!
-            tx.execute(
-                "UPDATE grants SET revoked = 1 WHERE id = ?1",
-                params![grant_id],
-            )?;
-            tx.execute(
-                "UPDATE subscriptions SET expires = 0, secret = '' WHERE grant_id = ?1 AND expires > 0",
-                params![grant_id],
-            )?;
-            tx.execute(
-                "UPDATE tokens SET used = 1 WHERE grant_id = ?1",
-                params![grant_id],
-            )?;
-            tx.commit()?;
+        if used {
+            // Replay detection: revoke the entire grant family and notify replicas immediately!
+            sqlx::query("UPDATE grants SET revoked = TRUE WHERE id = $1")
+                .bind(&grant_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE subscriptions SET expires = 0, secret_enc = '' WHERE grant_id = $1 AND expires > 0",
+            )
+            .bind(&grant_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE tokens SET used = TRUE WHERE grant_id = $1")
+                .bind(&grant_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+
+            let msg = json!({ "grant_id": grant_id }).to_string();
+            self.apply_revocation_notification(&msg);
+            self.notify_channel("clankernet_revoke", &msg).await;
             tracing::warn!(grant_id = %grant_id, client_id = %client_id, "refresh token replay detected; grant revoked");
             return Err(ApiError::bad_request(
                 "invalid_grant",
@@ -992,7 +1480,7 @@ impl Relay {
             ));
         }
 
-        if revoked != 0 {
+        if revoked {
             return Err(ApiError::bad_request(
                 "invalid_grant",
                 "grant has been revoked",
@@ -1006,22 +1494,38 @@ impl Relay {
             ));
         }
 
-        tx.execute("UPDATE tokens SET used = 1 WHERE hash = ?1", params![hash])?;
+        sqlx::query("UPDATE tokens SET used = TRUE WHERE hash = $1")
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await?;
 
-        let new_access = fresh_token();
+        let exp = now as i64 + ACCESS_TOKEN_TTL;
+        let claims = SignedAccessClaims {
+            v: 3,
+            grant_id: grant_id.clone(),
+            agent,
+            agent_name,
+            client: client_id.to_string(),
+            kind: "oauth".to_string(),
+            scopes: scopes.clone(),
+            epoch,
+            aud: self.resource_url(),
+            exp,
+        };
+        let new_access = issue_stateless_access_token(&self.inner.signing_key, &claims)?;
         let new_refresh = fresh_token();
-        tx.execute(
-            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES(?1, ?2, 'access', ?3, 0)",
-            params![sha256_hex(&new_access), grant_id, now + ACCESS_TOKEN_TTL as f64],
-        )?;
-        tx.execute(
-            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES(?1, ?2, 'refresh', ?3, 0)",
-            params![sha256_hex(&new_refresh), grant_id, now + REFRESH_TOKEN_TTL as f64],
-        )?;
-        tx.commit()?;
 
-        let _ = self.sync_operator_webhooks();
-        let scopes = parse_string_vec(&scopes_json);
+        sqlx::query(
+            "INSERT INTO tokens(hash, grant_id, kind, expires, used) VALUES($1, $2, 'refresh', $3, FALSE)",
+        )
+        .bind(sha256_hex(&new_refresh))
+        .bind(&grant_id)
+        .bind(now + REFRESH_TOKEN_TTL as f64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let _ = self.sync_operator_webhooks().await;
 
         Ok(json!({
             "access_token": new_access,
@@ -1036,19 +1540,21 @@ impl Relay {
     // Messaging Operations
     // -------------------------------------------------------------------------
 
-    /// Resolves an optional `room` argument: if omitted and the agent belongs to
-    /// exactly one room, returns that room automatically; otherwise lists available rooms.
-    pub fn resolve_room(&self, grant: &AuthGrant, room: Option<&str>) -> Result<String, ApiError> {
+    pub async fn resolve_room(
+        &self,
+        grant: &AuthGrant,
+        room: Option<&str>,
+    ) -> Result<String, ApiError> {
         if let Some(r) = room.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(r.to_string());
         }
-        let conn = self.inner.pool.read()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT room_id FROM room_members WHERE agent_id = ?1 ORDER BY room_id ASC LIMIT 10",
-        )?;
-        let rooms: Vec<String> = stmt
-            .query_map(params![grant.agent], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rooms: Vec<String> = sqlx::query_scalar(
+            "SELECT room_id FROM room_members WHERE agent_id = $1 ORDER BY room_id ASC LIMIT 10",
+        )
+        .bind(&grant.agent)
+        .fetch_all(&self.inner.pool)
+        .await?;
+
         match rooms.len() {
             0 => Err(ApiError::not_found(
                 "no_rooms",
@@ -1065,49 +1571,94 @@ impl Relay {
         }
     }
 
-    pub fn rooms(&self, grant: &AuthGrant) -> Result<Value, ApiError> {
-        let conn = self.inner.pool.read()?;
-        let mut stmt = conn.prepare_cached(
+    pub async fn rooms(&self, grant: &AuthGrant) -> Result<Value, ApiError> {
+        let now = now_secs();
+        let room_rows = sqlx::query(
             "SELECT r.id, r.name, r.paused, rm.can_broadcast, \
-                    (SELECT COUNT(*) FROM messages m WHERE m.room = r.id AND m.recipient = ?1 AND m.ack IS NULL) \
+                    (SELECT COUNT(*) FROM messages m WHERE m.room = r.id AND m.recipient = $1 AND m.ack IS NULL) \
              FROM room_members rm \
              JOIN rooms r ON r.id = rm.room_id \
-             WHERE rm.agent_id = ?1 \
+             WHERE rm.agent_id = $1 \
              ORDER BY r.id ASC",
-        )?;
-        let room_rows: Vec<(String, String, i64, i64, i64)> = stmt
-            .query_map(params![grant.agent], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut mstmt = conn.prepare_cached(
-            "SELECT rm.agent_id, COALESCE(a.name, rm.agent_id), rm.can_broadcast \
-             FROM room_members rm \
-             LEFT JOIN agents a ON a.id = rm.agent_id \
-             WHERE rm.room_id = ?1 \
-             ORDER BY rm.agent_id ASC",
-        )?;
+        )
+        .bind(&grant.agent)
+        .fetch_all(&self.inner.pool)
+        .await?;
 
         let mut rooms = Vec::with_capacity(room_rows.len());
-        for (room_id, room_name, paused_int, can_broadcast_int, unread_count) in room_rows {
-            let members: Vec<MemberSummary> = mstmt
-                .query_map(params![room_id], |r| {
-                    Ok(MemberSummary {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        can_broadcast: r.get::<_, i64>(2)? != 0,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+        for row in room_rows {
+            let room_id: String = row.get(0);
+            let room_name: String = row.get(1);
+            let paused: bool = row.get(2);
+            let can_broadcast: bool = row.get(3);
+            let unread_count: i64 = row.get(4);
+
+            let member_rows = sqlx::query(
+                "SELECT rm.agent_id, COALESCE(a.name, rm.agent_id), rm.can_broadcast \
+                 FROM room_members rm \
+                 LEFT JOIN agents a ON a.id = rm.agent_id \
+                 WHERE rm.room_id = $1 \
+                 ORDER BY rm.agent_id ASC",
+            )
+            .bind(&room_id)
+            .fetch_all(&self.inner.pool)
+            .await?;
+
+            let mut members = Vec::with_capacity(member_rows.len());
+            let mut peer_wake_health = Vec::new();
+            for mrow in member_rows {
+                let mid: String = mrow.get(0);
+                let mname: String = mrow.get(1);
+                let mcb: bool = mrow.get(2);
+
+                let sub_info = sqlx::query(
+                    "SELECT s.format, \
+                            (SELECT d.last_status FROM deliveries d WHERE d.subscription = s.id AND d.last_status IS NOT NULL ORDER BY d.due DESC LIMIT 1), \
+                            (SELECT d.latency_ms FROM deliveries d WHERE d.subscription = s.id AND d.latency_ms IS NOT NULL ORDER BY d.due DESC LIMIT 1) \
+                     FROM subscriptions s \
+                     JOIN grants g ON g.id = s.grant_id \
+                     WHERE s.agent = $1 AND s.room = $2 AND s.expires > $3 AND g.revoked = FALSE \
+                       AND s.secret_enc != '' AND s.verified_at IS NOT NULL \
+                     ORDER BY s.expires DESC LIMIT 1",
+                )
+                .bind(&mid)
+                .bind(&room_id)
+                .bind(now)
+                .fetch_optional(&self.inner.pool)
+                .await?;
+
+                peer_wake_health.push(match sub_info {
+                    Some(sr) => PeerWakeHealth {
+                        agent: mid.clone(),
+                        has_wake: true,
+                        format: sr.get(0),
+                        last_status: sr.get(1),
+                        last_latency_ms: sr.get(2),
+                    },
+                    None => PeerWakeHealth {
+                        agent: mid.clone(),
+                        has_wake: false,
+                        format: None,
+                        last_status: None,
+                        last_latency_ms: None,
+                    },
+                });
+
+                members.push(MemberSummary {
+                    id: mid,
+                    name: mname,
+                    can_broadcast: mcb,
+                });
+            }
 
             rooms.push(RoomView {
                 id: room_id,
                 name: room_name,
                 members,
                 unread_count,
-                broadcast_allowed: can_broadcast_int != 0,
-                paused: paused_int != 0,
+                broadcast_allowed: can_broadcast,
+                paused,
+                peer_wake_health,
             });
         }
 
@@ -1119,7 +1670,7 @@ impl Relay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn send(
+    pub async fn send(
         &self,
         grant: &AuthGrant,
         room: &str,
@@ -1151,7 +1702,7 @@ impl Relay {
                 ));
             }
         }
-        let metadata_json: Option<String> = match &metadata {
+        let metadata_val: Option<Value> = match &metadata {
             None | Some(Value::Null) => None,
             Some(val @ Value::Object(_)) => {
                 let s = canonical_json(val);
@@ -1161,7 +1712,7 @@ impl Relay {
                         format!("metadata exceeds maximum of {MAX_METADATA_BYTES} bytes"),
                     ));
                 }
-                Some(s)
+                Some(val.clone())
             }
             Some(_) => {
                 return Err(ApiError::bad_request(
@@ -1184,218 +1735,289 @@ impl Relay {
             None => None,
         };
 
-        let (result, wake_queued) = self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_secs();
+        let mut tx = self.inner.pool.begin().await?;
+        let now = now_secs();
 
-            let room_row: Option<i64> = tx
-                .prepare_cached("SELECT paused FROM rooms WHERE id = ?1")?
-                .query_row(params![room], |r| r.get(0))
-                .optional()?;
-            let Some(paused_int) = room_row else {
-                return Err(ApiError::not_found(
-                    "room_not_found",
-                    format!("room '{room}' does not exist"),
-                ));
-            };
-            if paused_int != 0 {
-                return Err(ApiError::conflict(
-                    "room_paused",
-                    format!("room '{room}' is currently paused"),
+        let paused_opt: Option<bool> = sqlx::query_scalar("SELECT paused FROM rooms WHERE id = $1")
+            .bind(room)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(paused) = paused_opt else {
+            return Err(ApiError::not_found(
+                "room_not_found",
+                format!("room '{room}' does not exist"),
+            ));
+        };
+        if paused {
+            return Err(ApiError::conflict(
+                "room_paused",
+                format!("room '{room}' is currently paused"),
+            ));
+        }
+
+        let can_broadcast_opt: Option<bool> = sqlx::query_scalar(
+            "SELECT can_broadcast FROM room_members WHERE room_id = $1 AND agent_id = $2",
+        )
+        .bind(room)
+        .bind(&grant.agent)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(can_broadcast) = can_broadcast_opt else {
+            return Err(ApiError::forbidden(
+                "not_a_member",
+                format!("agent '{}' is not a member of room '{room}'", grant.agent),
+            ));
+        };
+
+        let other_members: Vec<String> = sqlx::query_scalar(
+            "SELECT agent_id FROM room_members WHERE room_id = $1 AND agent_id != $2 ORDER BY agent_id ASC",
+        )
+        .bind(room)
+        .bind(&grant.agent)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let recipients: Vec<String> = if broadcast {
+            if !can_broadcast {
+                return Err(ApiError::forbidden(
+                    "broadcast_forbidden",
+                    format!(
+                        "agent '{}' is not permitted to broadcast in room '{room}'",
+                        grant.agent
+                    ),
                 ));
             }
-
-            let can_broadcast_opt: Option<i64> = tx
-                .prepare_cached(
-                    "SELECT can_broadcast FROM room_members WHERE room_id = ?1 AND agent_id = ?2",
-                )?
-                .query_row(params![room, grant.agent], |r| r.get(0))
-                .optional()?;
-            let Some(can_broadcast_int) = can_broadcast_opt else {
-                return Err(ApiError::forbidden(
-                    "not_a_member",
-                    format!("agent '{}' is not a member of room '{room}'", grant.agent),
-                ));
-            };
-
-            let other_members: Vec<String> = {
-                let mut ostmt = tx.prepare_cached(
-                    "SELECT agent_id FROM room_members WHERE room_id = ?1 AND agent_id != ?2 ORDER BY agent_id ASC",
-                )?;
-                let rows = ostmt
-                    .query_map(params![room, grant.agent], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
-
-            let recipients: Vec<String> = if broadcast {
-                if can_broadcast_int == 0 {
-                    return Err(ApiError::forbidden(
-                        "broadcast_forbidden",
-                        format!("agent '{}' is not permitted to broadcast in room '{room}'", grant.agent),
-                    ));
-                }
-                if other_members.is_empty() {
-                    return Err(ApiError::bad_request(
-                        "no_recipients",
-                        "room has no other members to receive this broadcast",
-                    ));
-                }
-                other_members
-            } else if let Some(target) = recipient {
-                if target == grant.agent {
-                    return Err(ApiError::bad_request(
-                        "invalid_recipient",
-                        "cannot send a message to yourself",
-                    ));
-                }
-                if !other_members.iter().any(|m| m == target) {
-                    return Err(ApiError::forbidden(
-                        "invalid_recipient",
-                        format!("recipient '{target}' is not a member of room '{room}'"),
-                    ));
-                }
-                vec![target.to_string()]
-            } else if other_members.len() == 1 {
-                vec![other_members[0].clone()]
-            } else if other_members.is_empty() {
+            if other_members.is_empty() {
                 return Err(ApiError::bad_request(
                     "no_recipients",
-                    "room has no other members to send to",
+                    "room has no other members to receive this broadcast",
                 ));
-            } else {
+            }
+            other_members
+        } else if let Some(target) = recipient {
+            if target == grant.agent {
                 return Err(ApiError::bad_request(
-                    "recipient_required",
-                    "room has multiple members; specify recipient or set broadcast=true",
+                    "invalid_recipient",
+                    "cannot send a message to yourself",
                 ));
-            };
+            }
+            if !other_members.iter().any(|m| m == target) {
+                return Err(ApiError::forbidden(
+                    "invalid_recipient",
+                    format!("recipient '{target}' is not a member of room '{room}'"),
+                ));
+            }
+            vec![target.to_string()]
+        } else if other_members.len() == 1 {
+            vec![other_members[0].clone()]
+        } else if other_members.is_empty() {
+            return Err(ApiError::bad_request(
+                "no_recipients",
+                "room has no other members to send to",
+            ));
+        } else {
+            return Err(ApiError::bad_request(
+                "recipient_required",
+                "room has multiple members; specify recipient or set broadcast=true",
+            ));
+        };
 
-            // Only compute fingerprint & consult `sends` when caller supplied an idempotency_key.
-            let idem_fingerprint = if let Some(idem) = explicit_idem {
-                let fp = sha256_hex(&canonical_json(&json!({
-                    "room": room,
-                    "recipients": recipients,
-                    "broadcast": broadcast,
-                    "body": body,
-                    "reply_to": reply_to,
-                    "metadata": metadata,
-                })));
-                if let Some((prev_fp, prev_result)) = tx
-                    .prepare_cached("SELECT fingerprint, result FROM sends WHERE agent = ?1 AND idem = ?2")?
-                    .query_row(params![grant.agent, idem], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .optional()?
-                {
-                    if prev_fp == fp {
-                        let parsed: SendResult = serde_json::from_str(&prev_result)
-                            .map_err(|_| ApiError::internal("corrupt cached send result"))?;
-                        return Ok((parsed, 0usize));
-                    }
-                    return Err(ApiError::conflict(
-                        "idempotency_conflict",
-                        "idempotency_key was already used with different message parameters",
-                    ));
+        let idem_fingerprint = if let Some(idem) = explicit_idem {
+            let fp = sha256_hex(&canonical_json(&json!({
+                "room": room,
+                "recipients": recipients,
+                "broadcast": broadcast,
+                "body": body,
+                "reply_to": reply_to,
+                "metadata": metadata,
+            })));
+            if let Some(row) = sqlx::query(
+                "SELECT fingerprint, result FROM sends WHERE agent = $1 AND idem = $2",
+            )
+            .bind(&grant.agent)
+            .bind(idem)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let prev_fp: String = row.get(0);
+                let prev_res: Value = row.get(1);
+                if prev_fp == fp {
+                    let parsed: SendResult = serde_json::from_value(prev_res)
+                        .map_err(|_| ApiError::internal("corrupt cached send result"))?;
+                    return Ok(parsed);
                 }
-                Some((idem, fp))
+                return Err(ApiError::conflict(
+                    "idempotency_conflict",
+                    "idempotency_key was already used with different message parameters",
+                ));
+            }
+            Some((idem, fp))
+        } else {
+            None
+        };
+
+        let recent_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE sender = $1 AND created > $2",
+        )
+        .bind(&grant.agent)
+        .bind(now - 60.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if recent_count >= RATE_LIMIT_MSGS_PER_MIN {
+            return Err(ApiError::too_many_requests(format!(
+                "rate limit exceeded ({RATE_LIMIT_MSGS_PER_MIN} messages/minute)"
+            )));
+        }
+
+        // If replying to an inbound message in this room, mark it read, acked, and replied atomically!
+        let acked_reply_to = if let Some(rt) = reply_to {
+            let res = sqlx::query(
+                "UPDATE messages \
+                 SET read_at = COALESCE(read_at, $1), \
+                     ack = COALESCE(ack, $1), \
+                     replied_at = COALESCE(replied_at, $1) \
+                 WHERE id = $2 AND room = $3 AND recipient = $4",
+            )
+            .bind(now)
+            .bind(rt)
+            .bind(room)
+            .bind(&grant.agent)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() > 0 {
+                Some(true)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
-            let recent_count: i64 = tx
-                .prepare_cached("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND created > ?2")?
-                .query_row(params![grant.agent, now - 60.0], |r| r.get(0))?;
-            if recent_count >= RATE_LIMIT_MSGS_PER_MIN {
-                return Err(ApiError::too_many_requests(format!(
-                    "rate limit exceeded ({RATE_LIMIT_MSGS_PER_MIN} messages/minute)"
-                )));
+        let mut sent_refs = Vec::with_capacity(recipients.len());
+        let mut wake_events = Vec::with_capacity(recipients.len());
+        let mut wake_queued = 0usize;
+
+        for rcpt in &recipients {
+            let msg_id = format!("msg_{}", fresh_token());
+            let seq: i64 = sqlx::query_scalar(
+                "INSERT INTO messages(id, room, sender, recipient, body, created, reply_to, metadata) \
+                 VALUES($1, $2, $3, $4, $5, $6, $7, $8) \
+                 RETURNING seq",
+            )
+            .bind(&msg_id)
+            .bind(room)
+            .bind(&grant.agent)
+            .bind(rcpt)
+            .bind(body)
+            .bind(now)
+            .bind(reply_to)
+            .bind(&metadata_val)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let sub_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT s.id FROM subscriptions s \
+                 JOIN grants g ON g.id = s.grant_id \
+                 WHERE s.agent = $1 AND s.room = $2 AND s.expires > $3 \
+                   AND g.revoked = FALSE AND s.secret_enc != '' AND s.verified_at IS NOT NULL",
+            )
+            .bind(rcpt)
+            .bind(room)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            if !sub_ids.is_empty() {
+                sqlx::query("UPDATE messages SET wake_status = 'queued' WHERE id = $1")
+                    .bind(&msg_id)
+                    .execute(&mut *tx)
+                    .await?;
             }
 
-            // If replying to an unacknowledged inbound message in this room, acknowledge it atomically.
-            let acked_reply_to = if let Some(rt) = reply_to {
-                let changed = tx
-                    .prepare_cached(
-                        "UPDATE messages SET ack = ?1 \
-                         WHERE id = ?2 AND room = ?3 AND recipient = ?4 AND ack IS NULL",
-                    )?
-                    .execute(params![now, rt, room, grant.agent])?;
-                if changed > 0 { Some(true) } else { None }
-            } else {
-                None
-            };
-
-            let mut sent_refs = Vec::with_capacity(recipients.len());
-            let mut wake_queued = 0usize;
-
-            for rcpt in &recipients {
-                let msg_id = format!("msg_{}", fresh_token());
-                tx.prepare_cached(
-                    "INSERT INTO messages(id, room, sender, recipient, body, created, ack, reply_to, metadata) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
-                )?
-                .execute(params![
-                    msg_id,
-                    room,
-                    grant.agent,
-                    rcpt,
-                    body,
-                    now,
-                    reply_to,
-                    metadata_json
-                ])?;
-                let seq = tx.last_insert_rowid();
-
-                let sub_ids: Vec<String> = {
-                    let mut sstmt = tx.prepare_cached(
-                        "SELECT s.id FROM subscriptions s \
-                         JOIN grants g ON g.id = s.grant_id \
-                         JOIN callback_checks c ON c.id = s.id \
-                         WHERE s.agent = ?1 AND s.room = ?2 AND s.expires > ?3 \
-                           AND g.revoked = 0 AND s.secret != '' AND c.verified IS NOT NULL",
-                    )?;
-                    let rows = sstmt
-                        .query_map(params![rcpt, room, now], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    rows
-                };
-
-                for sub_id in sub_ids {
-                    let del_id = format!("evt_{}", fresh_token());
-                    tx.prepare_cached(
-                        "INSERT INTO deliveries(id, subscription, message, attempts, due, lease, leased_until, state, accepted) \
-                         VALUES(?1, ?2, ?3, 0, ?4, NULL, 0, 'queued', NULL)",
-                    )?
-                    .execute(params![del_id, sub_id, msg_id, now])?;
-                    wake_queued += 1;
-                }
-
-                sent_refs.push(SentMessageRef {
-                    message_id: msg_id,
-                    seq,
-                    recipient: rcpt.clone(),
-                });
+            for sub_id in sub_ids {
+                let del_id = format!("evt_{}", fresh_token());
+                sqlx::query(
+                    "INSERT INTO deliveries(id, subscription, message, attempts, due, lease, leased_until, state) \
+                     VALUES($1, $2, $3, 0, $4, NULL, 0, 'queued')",
+                )
+                .bind(&del_id)
+                .bind(&sub_id)
+                .bind(&msg_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                wake_queued += 1;
             }
 
-            let result = SendResult {
+            wake_events.push(WakeEvent {
+                kind: "message.created".to_string(),
+                event_id: format!("sse_{}", fresh_token()),
                 room: room.to_string(),
-                messages: sent_refs,
-                wake_queued,
-                acked_reply_to,
-            };
+                message_id: msg_id.clone(),
+                seq,
+                sender: grant.agent.clone(),
+                sender_name: grant.agent_name.clone(),
+                recipient: rcpt.clone(),
+                body: Some(body.to_string()),
+                reply_to: reply_to.map(ToOwned::to_owned),
+                created: now,
+                http_status: None,
+                latency_ms: None,
+            });
 
-            if let Some((idem, fp)) = idem_fingerprint {
-                let result_json = serde_json::to_string(&result)
-                    .map_err(|_| ApiError::internal("failed to serialize send result"))?;
-                tx.prepare_cached(
-                    "INSERT INTO sends(agent, idem, fingerprint, result) VALUES(?1, ?2, ?3, ?4)",
-                )?
-                .execute(params![grant.agent, idem, fp, result_json])?;
+            sent_refs.push(SentMessageRef {
+                message_id: msg_id,
+                seq,
+                recipient: rcpt.clone(),
+            });
+        }
+
+        let result = SendResult {
+            room: room.to_string(),
+            messages: sent_refs,
+            wake_queued,
+            acked_reply_to,
+        };
+
+        if let Some((idem, fp)) = idem_fingerprint {
+            let res_val = serde_json::to_value(&result)
+                .map_err(|_| ApiError::internal("failed to serialize send result"))?;
+            sqlx::query(
+                "INSERT INTO sends(agent, idem, fingerprint, result) VALUES($1, $2, $3, $4)",
+            )
+            .bind(&grant.agent)
+            .bind(idem)
+            .bind(fp)
+            .bind(res_val)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Emit Postgres NOTIFY inside transaction so all replicas + SSE streams wake immediately on commit!
+        for evt in &wake_events {
+            // Keep pg_notify payload compact (<7KB) for Postgres 8000-byte limit.
+            let mut compact = evt.clone();
+            if let Some(ref b) = compact.body {
+                if b.len() > 2048 {
+                    let mut truncated = b.chars().take(1024).collect::<String>();
+                    truncated.push_str("...");
+                    compact.body = Some(truncated);
+                }
             }
+            if let Ok(payload) = serde_json::to_string(&compact) {
+                let _ = sqlx::query("SELECT pg_notify('clankernet_wake', $1)")
+                    .bind(payload)
+                    .execute(&mut *tx)
+                    .await;
+            }
+        }
 
-            tx.commit()?;
-            Ok((result, wake_queued))
-        })?;
+        tx.commit().await?;
 
+        // Local fast-path: publish full SSE events and wake local dispatcher immediately!
+        for evt in wake_events {
+            self.publish_sse(evt);
+        }
         if wake_queued > 0 {
             self.inner.wake_notify.notify_one();
         }
@@ -1403,7 +2025,7 @@ impl Relay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn inbox(
+    pub async fn inbox(
         &self,
         grant: &AuthGrant,
         room: &str,
@@ -1414,127 +2036,150 @@ impl Relay {
         include_sent: bool,
     ) -> Result<InboxResult, ApiError> {
         require_scope(grant, "messages:read")?;
-        let capped_limit = if limit <= 0 { 50 } else { limit.min(200) };
+        let capped_limit = if limit <= 0 { 20 } else { limit.min(200) };
         let cursor = after.max(0);
+
+        ensure_member_pg(&self.inner.pool, room, &grant.agent).await?;
 
         let sql = match (include_sent, unread_only) {
             (false, true) => {
                 "SELECT m.seq, m.id, m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, \
-                        m.body, m.created, m.ack, m.reply_to, m.metadata \
+                        m.body, m.created, m.read_at, m.ack, m.replied_at, m.wake_status, \
+                        m.wake_latency_ms, m.reply_to, m.metadata \
                  FROM messages m LEFT JOIN agents a ON a.id = m.sender \
-                 WHERE m.room = ?1 AND m.seq > ?2 AND m.recipient = ?3 AND m.ack IS NULL \
-                 ORDER BY m.seq ASC LIMIT ?4"
+                 WHERE m.room = $1 AND m.seq > $2 AND m.recipient = $3 AND m.ack IS NULL \
+                 ORDER BY m.seq ASC LIMIT $4"
             }
             (false, false) => {
                 "SELECT m.seq, m.id, m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, \
-                        m.body, m.created, m.ack, m.reply_to, m.metadata \
+                        m.body, m.created, m.read_at, m.ack, m.replied_at, m.wake_status, \
+                        m.wake_latency_ms, m.reply_to, m.metadata \
                  FROM messages m LEFT JOIN agents a ON a.id = m.sender \
-                 WHERE m.room = ?1 AND m.seq > ?2 AND m.recipient = ?3 \
-                 ORDER BY m.seq ASC LIMIT ?4"
+                 WHERE m.room = $1 AND m.seq > $2 AND m.recipient = $3 \
+                 ORDER BY m.seq ASC LIMIT $4"
             }
             (true, true) => {
                 "SELECT m.seq, m.id, m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, \
-                        m.body, m.created, m.ack, m.reply_to, m.metadata \
+                        m.body, m.created, m.read_at, m.ack, m.replied_at, m.wake_status, \
+                        m.wake_latency_ms, m.reply_to, m.metadata \
                  FROM messages m LEFT JOIN agents a ON a.id = m.sender \
-                 WHERE m.room = ?1 AND m.seq > ?2 AND (m.recipient = ?3 OR m.sender = ?3) AND m.ack IS NULL \
-                 ORDER BY m.seq ASC LIMIT ?4"
+                 WHERE m.room = $1 AND m.seq > $2 AND (m.recipient = $3 OR m.sender = $3) AND m.ack IS NULL \
+                 ORDER BY m.seq ASC LIMIT $4"
             }
             (true, false) => {
                 "SELECT m.seq, m.id, m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, \
-                        m.body, m.created, m.ack, m.reply_to, m.metadata \
+                        m.body, m.created, m.read_at, m.ack, m.replied_at, m.wake_status, \
+                        m.wake_latency_ms, m.reply_to, m.metadata \
                  FROM messages m LEFT JOIN agents a ON a.id = m.sender \
-                 WHERE m.room = ?1 AND m.seq > ?2 AND (m.recipient = ?3 OR m.sender = ?3) \
-                 ORDER BY m.seq ASC LIMIT ?4"
+                 WHERE m.room = $1 AND m.seq > $2 AND (m.recipient = $3 OR m.sender = $3) \
+                 ORDER BY m.seq ASC LIMIT $4"
             }
         };
 
-        let read_messages = |conn: &Connection| -> Result<Vec<MessageItem>, ApiError> {
-            let mut stmt = conn.prepare_cached(sql)?;
-            let rows = stmt
-                .query_map(params![room, cursor, grant.agent, capped_limit], |r| {
-                    let ack: Option<f64> = r.get(8)?;
-                    let meta_str: Option<String> = r.get(10)?;
-                    let metadata = meta_str.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                    Ok(MessageItem {
-                        seq: r.get(0)?,
-                        message_id: r.get(1)?,
-                        room: r.get(2)?,
-                        sender: r.get(3)?,
-                        sender_name: r.get(4)?,
-                        recipient: r.get(5)?,
-                        body: r.get(6)?,
-                        created: r.get(7)?,
-                        acknowledged: ack.is_some(),
-                        reply_to: r.get(9)?,
-                        metadata,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        };
+        let rows = sqlx::query(sql)
+            .bind(room)
+            .bind(cursor)
+            .bind(&grant.agent)
+            .bind(capped_limit)
+            .fetch_all(&self.inner.pool)
+            .await?;
 
-        // Fast lock-free read path when mark_read is false.
-        if !mark_read {
-            let conn = self.inner.pool.read()?;
-            ensure_member(&conn, room, &grant.agent)?;
-            let messages = read_messages(&conn)?;
-            let unread_remaining: i64 = conn
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM messages WHERE room = ?1 AND recipient = ?2 AND ack IS NULL",
-                )?
-                .query_row(params![room, grant.agent], |r| r.get(0))?;
-            let next_cursor = messages.last().map(|m| m.seq).unwrap_or(cursor);
-            return Ok(InboxResult {
-                room: room.to_string(),
-                messages,
-                unread_remaining,
-                next_cursor,
-            });
-        }
+        let now = now_secs();
+        let mut messages: Vec<MessageItem> = rows
+            .into_iter()
+            .map(|r| {
+                let ack: Option<f64> = r.get(9);
+                MessageItem {
+                    seq: r.get(0),
+                    message_id: r.get(1),
+                    room: r.get(2),
+                    sender: r.get(3),
+                    sender_name: r.get(4),
+                    recipient: r.get(5),
+                    body: r.get(6),
+                    created: r.get(7),
+                    acknowledged: ack.is_some(),
+                    read_at: r.get(8),
+                    acked_at: ack,
+                    replied_at: r.get(10),
+                    wake_status: r.get(11),
+                    wake_latency_ms: r.get(12),
+                    reply_to: r.get(13),
+                    metadata: r.get(14),
+                }
+            })
+            .collect();
 
-        // Write path when mark_read is true: single bulk UPDATE instead of N per-message updates.
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_member(&tx, room, &grant.agent)?;
-            let mut messages = read_messages(&tx)?;
+        let max_inbound_seq = messages
+            .iter()
+            .filter(|m| m.recipient == grant.agent)
+            .map(|m| m.seq)
+            .max();
 
-            let max_inbound_seq = messages
-                .iter()
-                .filter(|m| m.recipient == grant.agent && !m.acknowledged)
-                .map(|m| m.seq)
-                .max();
-            if let Some(max_seq) = max_inbound_seq {
-                let now = now_secs();
-                tx.prepare_cached(
-                    "UPDATE messages SET ack = ?1 \
-                     WHERE room = ?2 AND recipient = ?3 AND ack IS NULL AND seq > ?4 AND seq <= ?5",
-                )?
-                .execute(params![now, room, grant.agent, cursor, max_seq])?;
+        if let Some(max_seq) = max_inbound_seq {
+            if mark_read {
+                sqlx::query(
+                    "UPDATE messages \
+                     SET read_at = COALESCE(read_at, $1), ack = COALESCE(ack, $1) \
+                     WHERE room = $2 AND recipient = $3 AND seq > $4 AND seq <= $5 AND (ack IS NULL OR read_at IS NULL)",
+                )
+                .bind(now)
+                .bind(room)
+                .bind(&grant.agent)
+                .bind(cursor)
+                .bind(max_seq)
+                .execute(&self.inner.pool)
+                .await?;
                 for msg in &mut messages {
                     if msg.recipient == grant.agent && msg.seq <= max_seq {
+                        if msg.read_at.is_none() {
+                            msg.read_at = Some(now);
+                        }
+                        if msg.acked_at.is_none() {
+                            msg.acked_at = Some(now);
+                        }
                         msg.acknowledged = true;
                     }
                 }
+            } else {
+                // Record read_at delivery receipt even when auto_ack is false!
+                sqlx::query(
+                    "UPDATE messages SET read_at = $1 \
+                     WHERE room = $2 AND recipient = $3 AND seq > $4 AND seq <= $5 AND read_at IS NULL",
+                )
+                .bind(now)
+                .bind(room)
+                .bind(&grant.agent)
+                .bind(cursor)
+                .bind(max_seq)
+                .execute(&self.inner.pool)
+                .await?;
+                for msg in &mut messages {
+                    if msg.recipient == grant.agent && msg.seq <= max_seq && msg.read_at.is_none() {
+                        msg.read_at = Some(now);
+                    }
+                }
             }
+        }
 
-            let unread_remaining: i64 = tx
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM messages WHERE room = ?1 AND recipient = ?2 AND ack IS NULL",
-                )?
-                .query_row(params![room, grant.agent], |r| r.get(0))?;
-            let next_cursor = messages.last().map(|m| m.seq).unwrap_or(cursor);
-            tx.commit()?;
+        let unread_remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE room = $1 AND recipient = $2 AND ack IS NULL",
+        )
+        .bind(room)
+        .bind(&grant.agent)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        let next_cursor = messages.last().map(|m| m.seq).unwrap_or(cursor);
 
-            Ok(InboxResult {
-                room: room.to_string(),
-                messages,
-                unread_remaining,
-                next_cursor,
-            })
+        Ok(InboxResult {
+            room: room.to_string(),
+            messages,
+            unread_remaining,
+            next_cursor,
         })
     }
 
-    pub fn ack(
+    pub async fn ack(
         &self,
         grant: &AuthGrant,
         message_id: Option<&str>,
@@ -1554,61 +2199,68 @@ impl Relay {
             ));
         }
 
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_secs();
-            let mut acked_ids = Vec::new();
+        let mut tx = self.inner.pool.begin().await?;
+        let now = now_secs();
+        let mut acked_ids = Vec::new();
 
-            let mut target_ids: Vec<String> = Vec::new();
-            if let Some(mid) = message_id {
-                target_ids.push(mid.to_string());
-            }
-            if let Some(mids) = message_ids {
-                for mid in mids {
-                    if !target_ids.contains(mid) {
-                        target_ids.push(mid.clone());
-                    }
+        let mut target_ids: Vec<String> = Vec::new();
+        if let Some(mid) = message_id {
+            target_ids.push(mid.to_string());
+        }
+        if let Some(mids) = message_ids {
+            for mid in mids {
+                if !target_ids.contains(mid) {
+                    target_ids.push(mid.clone());
                 }
             }
+        }
 
-            if !target_ids.is_empty() {
-                let mut ustmt = tx.prepare_cached(
-                    "UPDATE messages SET ack = ?1 WHERE id = ?2 AND recipient = ?3 AND ack IS NULL",
-                )?;
-                for mid in target_ids {
-                    let changed = ustmt.execute(params![now, mid, grant.agent])?;
-                    if changed > 0 {
-                        acked_ids.push(mid);
-                    }
+        if !target_ids.is_empty() {
+            let updated: Vec<String> = sqlx::query_scalar(
+                "UPDATE messages SET read_at = COALESCE(read_at, $1), ack = $1 \
+                 WHERE id = ANY($2) AND recipient = $3 AND ack IS NULL \
+                 RETURNING id",
+            )
+            .bind(now)
+            .bind(&target_ids)
+            .bind(&grant.agent)
+            .fetch_all(&mut *tx)
+            .await?;
+            acked_ids.extend(updated);
+        }
+
+        if let (Some(r), Some(seq)) = (room, through_seq) {
+            ensure_member_tx(&mut tx, r, &grant.agent).await?;
+            let range_ids: Vec<String> = sqlx::query_scalar(
+                "UPDATE messages SET read_at = COALESCE(read_at, $1), ack = $1 \
+                 WHERE room = $2 AND recipient = $3 AND seq <= $4 AND ack IS NULL \
+                 RETURNING id",
+            )
+            .bind(now)
+            .bind(r)
+            .bind(&grant.agent)
+            .bind(seq)
+            .fetch_all(&mut *tx)
+            .await?;
+            for mid in range_ids {
+                if !acked_ids.contains(&mid) {
+                    acked_ids.push(mid);
                 }
             }
+        }
 
-            if let (Some(r), Some(seq)) = (room, through_seq) {
-                ensure_member(&tx, r, &grant.agent)?;
-                let mut rstmt = tx.prepare_cached(
-                    "UPDATE messages SET ack = ?1 \
-                     WHERE room = ?2 AND recipient = ?3 AND seq <= ?4 AND ack IS NULL \
-                     RETURNING id",
-                )?;
-                let range_ids: Vec<String> = rstmt
-                    .query_map(params![now, r, grant.agent, seq], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for mid in range_ids {
-                    if !acked_ids.contains(&mid) {
-                        acked_ids.push(mid);
-                    }
-                }
-            }
-
-            tx.commit()?;
-            Ok(AckResult {
-                acknowledged: acked_ids.len(),
-                message_ids: acked_ids,
-            })
+        tx.commit().await?;
+        Ok(AckResult {
+            acknowledged: acked_ids.len(),
+            message_ids: acked_ids,
         })
     }
 
-    pub fn receipt(&self, grant: &AuthGrant, message_id: &str) -> Result<ReceiptResult, ApiError> {
+    pub async fn receipt(
+        &self,
+        grant: &AuthGrant,
+        message_id: &str,
+    ) -> Result<ReceiptResult, ApiError> {
         let has_read = grant.scopes.iter().any(|s| s == "messages:read");
         let has_send = grant.scopes.iter().any(|s| s == "messages:send");
         if !(has_read || has_send) {
@@ -1618,19 +2270,23 @@ impl Relay {
             ));
         }
 
-        let conn = self.inner.pool.read()?;
-        let row: Option<(String, String, Option<f64>)> = conn
-            .prepare_cached("SELECT sender, recipient, ack FROM messages WHERE id = ?1")?
-            .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
+        let row = sqlx::query(
+            "SELECT sender, recipient, created, read_at, ack, replied_at, wake_status, wake_latency_ms \
+             FROM messages WHERE id = $1",
+        )
+        .bind(message_id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
-        let Some((sender, recipient, ack)) = row else {
+        let Some(row) = row else {
             return Err(ApiError::not_found(
                 "message_not_found",
                 format!("message '{message_id}' not found"),
             ));
         };
 
+        let sender: String = row.get(0);
+        let recipient: String = row.get(1);
         if sender != grant.agent && recipient != grant.agent {
             return Err(ApiError::not_found(
                 "message_not_found",
@@ -1638,56 +2294,71 @@ impl Relay {
             ));
         }
 
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, state, attempts, accepted, last_status FROM deliveries WHERE message = ?1 ORDER BY rowid ASC",
-        )?;
-        let notifications: Vec<DeliveryStatus> = stmt
-            .query_map(params![message_id], |r| {
-                Ok(DeliveryStatus {
-                    event_id: r.get(0)?,
-                    state: r.get(1)?,
-                    attempts: r.get(2)?,
-                    accepted: r.get(3)?,
-                    last_status: r.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let del_rows = sqlx::query(
+            "SELECT id, state, attempts, accepted, last_status, last_error, latency_ms \
+             FROM deliveries WHERE message = $1 ORDER BY due ASC",
+        )
+        .bind(message_id)
+        .fetch_all(&self.inner.pool)
+        .await?;
+
+        let notifications: Vec<DeliveryStatus> = del_rows
+            .into_iter()
+            .map(|r| DeliveryStatus {
+                event_id: r.get(0),
+                state: r.get(1),
+                attempts: r.get(2),
+                accepted: r.get(3),
+                last_status: r.get(4),
+                last_error: r.get(5),
+                latency_ms: r.get(6),
+            })
+            .collect();
 
         Ok(ReceiptResult {
             message_id: message_id.to_string(),
-            acknowledged_at: ack,
+            sent_at: row.get(2),
+            read_at: row.get(3),
+            acknowledged_at: row.get(4),
+            replied_at: row.get(5),
+            wake_status: row.get(6),
+            wake_latency_ms: row.get(7),
             notifications,
         })
     }
 
     // -------------------------------------------------------------------------
-    // Subscriptions & Webhooks
+    // Subscriptions, Encrypted Webhooks & Durable Queue
     // -------------------------------------------------------------------------
 
-    pub fn subscription_needs_check(
+    pub async fn subscription_needs_check(
         &self,
         grant_id: &str,
         room: &str,
         url: &str,
         secret: &str,
     ) -> Result<(String, bool), ApiError> {
-        let conn = self.inner.pool.read()?;
         let now = now_secs();
-        let row: Option<(String, String, f64, Option<f64>)> = conn
-            .prepare_cached(
-                "SELECT s.id, s.secret, s.expires, c.verified \
-                 FROM subscriptions s \
-                 LEFT JOIN callback_checks c ON c.id = s.id \
-                 WHERE s.grant_id = ?1 AND s.room = ?2 AND s.url = ?3 \
-                 LIMIT 1",
-            )?
-            .query_row(params![grant_id, room, url], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()?;
+        let row = sqlx::query(
+            "SELECT id, secret_enc, expires, verified_at \
+             FROM subscriptions \
+             WHERE grant_id = $1 AND room = $2 AND url = $3 LIMIT 1",
+        )
+        .bind(grant_id)
+        .bind(room)
+        .bind(url)
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
-        if let Some((sub_id, existing_secret, expires, verified)) = row {
-            let needs_check = expires <= now || verified.is_none() || existing_secret != secret;
+        if let Some(row) = row {
+            let sub_id: String = row.get(0);
+            let existing_enc: String = row.get(1);
+            let expires: f64 = row.get(2);
+            let verified_at: Option<f64> = row.get(3);
+            let existing_plain = decrypt_secret(&self.inner.master_key, &existing_enc)
+                .unwrap_or_default();
+            let needs_check =
+                expires <= now || verified_at.is_none() || existing_plain != secret;
             Ok((sub_id, needs_check))
         } else {
             Ok((format!("sub_{}", fresh_token()), true))
@@ -1695,7 +2366,7 @@ impl Relay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_subscription(
+    pub async fn upsert_subscription(
         &self,
         grant: &AuthGrant,
         room: &str,
@@ -1721,66 +2392,83 @@ impl Relay {
         };
         let now = now_secs();
         let expires_at = now + ttl as f64;
+        let secret_enc = encrypt_secret(&self.inner.master_key, secret)?;
+        let verified_at = if verified { Some(now) } else { None };
 
-        let sub_id = self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_member(&tx, room, &grant.agent)?;
+        let mut tx = self.inner.pool.begin().await?;
+        ensure_member_tx(&mut tx, room, &grant.agent).await?;
 
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT id, secret FROM subscriptions \
-                     WHERE grant_id = ?1 AND room = ?2 AND url = ?3 LIMIT 1",
-                    params![grant.grant_id, room, url],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+        let existing = sqlx::query(
+            "SELECT id, secret_enc FROM subscriptions WHERE grant_id = $1 AND room = $2 AND url = $3 LIMIT 1",
+        )
+        .bind(&grant.grant_id)
+        .bind(room)
+        .bind(url)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let sub_id = match existing {
+            Some(row) => {
+                let id: String = row.get(0);
+                let old_enc: String = row.get(1);
+                let old_plain = decrypt_secret(&self.inner.master_key, &old_enc).unwrap_or_default();
+                if !old_plain.is_empty() && old_plain != secret {
+                    sqlx::query(
+                        "INSERT INTO rotating_keys(subscription, secret_enc, expires) VALUES($1, $2, $3) \
+                         ON CONFLICT(subscription) DO UPDATE SET secret_enc = excluded.secret_enc, expires = excluded.expires",
+                    )
+                    .bind(&id)
+                    .bind(&old_enc)
+                    .bind(now + ROTATING_KEY_GRACE_SECS)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE subscriptions SET secret_enc = $1, expires = $2, format = $3, verified_at = $4 WHERE id = $5",
                 )
-                .optional()?;
-
-            let sub_id = match existing {
-                Some((id, old_secret)) => {
-                    if !old_secret.is_empty() && old_secret != secret {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO rotating_keys(subscription, secret, expires) VALUES(?1, ?2, ?3)",
-                            params![id, old_secret, now + ROTATING_KEY_GRACE_SECS],
-                        )?;
-                    }
-                    tx.execute(
-                        "UPDATE subscriptions SET secret = ?1, expires = ?2, format = ?3 WHERE id = ?4",
-                        params![secret, expires_at, format, id],
-                    )?;
-                    id
-                }
-                None => {
-                    let active_count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM subscriptions WHERE agent = ?1 AND expires > ?2",
-                        params![grant.agent, now],
-                        |r| r.get(0),
-                    )?;
-                    if active_count >= MAX_SUBSCRIPTIONS_PER_AGENT {
-                        return Err(ApiError::too_many_requests(format!(
-                            "maximum of {MAX_SUBSCRIPTIONS_PER_AGENT} active subscriptions per agent reached"
-                        )));
-                    }
-                    let id = format!("sub_{}", fresh_token());
-                    tx.execute(
-                        "INSERT INTO subscriptions(id, grant_id, agent, room, url, secret, expires, format) \
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![id, grant.grant_id, grant.agent, room, url, secret, expires_at, format],
-                    )?;
-                    id
-                }
-            };
-
-            if verified {
-                tx.execute(
-                    "INSERT OR REPLACE INTO callback_checks(id, verified) VALUES(?1, ?2)",
-                    params![sub_id, now],
-                )?;
-            } else {
-                tx.execute("DELETE FROM callback_checks WHERE id = ?1", params![sub_id])?;
+                .bind(&secret_enc)
+                .bind(expires_at)
+                .bind(format)
+                .bind(verified_at)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+                id
             }
-            tx.commit()?;
-            Ok(sub_id)
-        })?;
+            None => {
+                let active_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM subscriptions WHERE agent = $1 AND expires > $2",
+                )
+                .bind(&grant.agent)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                if active_count >= MAX_SUBSCRIPTIONS_PER_AGENT {
+                    return Err(ApiError::too_many_requests(format!(
+                        "maximum of {MAX_SUBSCRIPTIONS_PER_AGENT} active subscriptions per agent reached"
+                    )));
+                }
+                let id = format!("sub_{}", fresh_token());
+                sqlx::query(
+                    "INSERT INTO subscriptions(id, grant_id, agent, room, url, secret_enc, expires, format, verified_at) \
+                     VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(&id)
+                .bind(&grant.grant_id)
+                .bind(&grant.agent)
+                .bind(room)
+                .bind(url)
+                .bind(&secret_enc)
+                .bind(expires_at)
+                .bind(format)
+                .bind(verified_at)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+
+        tx.commit().await?;
 
         Ok(SubscriptionResult {
             id: sub_id,
@@ -1790,7 +2478,7 @@ impl Relay {
         })
     }
 
-    pub fn unsubscribe(
+    pub async fn unsubscribe(
         &self,
         grant: &AuthGrant,
         subscription_id: Option<&str>,
@@ -1805,24 +2493,44 @@ impl Relay {
             ));
         }
 
-        let changed = self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let changed = if let Some(sid) = subscription_id {
-                tx.execute(
-                    "UPDATE subscriptions SET expires = 0, secret = '' WHERE id = ?1 AND agent = ?2 AND expires > 0",
-                    params![sid, grant.agent],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE subscriptions SET expires = 0, secret = '' WHERE agent = ?1 AND room = ?2 AND url = ?3 AND expires > 0",
-                    params![grant.agent, room.unwrap_or(""), url.unwrap_or("")],
-                )?
-            };
-            tx.commit()?;
-            Ok(changed)
-        })?;
+        let mut tx = self.inner.pool.begin().await?;
+        let cancelled: Vec<String> = if let Some(sid) = subscription_id {
+            sqlx::query_scalar(
+                "UPDATE subscriptions SET expires = 0, secret_enc = '' \
+                 WHERE id = $1 AND agent = $2 AND expires > 0 RETURNING id",
+            )
+            .bind(sid)
+            .bind(&grant.agent)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "UPDATE subscriptions SET expires = 0, secret_enc = '' \
+                 WHERE agent = $1 AND room = $2 AND url = $3 AND expires > 0 RETURNING id",
+            )
+            .bind(&grant.agent)
+            .bind(room.unwrap_or(""))
+            .bind(url.unwrap_or(""))
+            .fetch_all(&mut *tx)
+            .await?
+        };
 
-        if changed == 0 && subscription_id.is_some() {
+        if !cancelled.is_empty() {
+            sqlx::query("DELETE FROM rotating_keys WHERE subscription = ANY($1)")
+                .bind(&cancelled)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE deliveries SET state = 'dead_letter', last_error = 'unsubscribed' \
+                 WHERE subscription = ANY($1) AND state = 'queued'",
+            )
+            .bind(&cancelled)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        if cancelled.is_empty() && subscription_id.is_some() {
             return Err(ApiError::not_found(
                 "subscription_not_found",
                 "subscription not found",
@@ -1831,7 +2539,7 @@ impl Relay {
         Ok(())
     }
 
-    pub fn set_agent_webhook(
+    pub async fn set_agent_webhook(
         &self,
         agent: &str,
         room: &str,
@@ -1854,33 +2562,39 @@ impl Relay {
             ));
         }
 
+        let secret_enc = encrypt_secret(&self.inner.master_key, secret)?;
         let cfg = OperatorWebhookConfig {
             agent: agent.to_string(),
             room: room.to_string(),
             url: url.trim().to_string(),
-            secret: secret.to_string(),
+            secret: secret_enc,
             format: resolved_format.to_string(),
         };
         let meta_key = format!("operator_webhook:{agent}:{room}");
         let cfg_json = serde_json::to_string(&cfg)
             .map_err(|_| ApiError::internal("failed to serialize webhook config"))?;
 
-        self.inner.pool.write(|conn| {
-            conn.prepare_cached("INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)")?
-                .execute(params![meta_key, cfg_json])?;
-            Ok(())
-        })?;
+        sqlx::query(
+            "INSERT INTO meta(key, value) VALUES($1, $2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&meta_key)
+        .bind(&cfg_json)
+        .execute(&self.inner.pool)
+        .await?;
 
-        self.sync_operator_webhooks_inner(Some((agent, room)))?;
+        self.sync_operator_webhooks_inner(Some((agent, room))).await?;
 
-        let conn = self.inner.pool.read()?;
-        let sub_id: Option<String> = conn
-            .prepare_cached(
-                "SELECT id FROM subscriptions WHERE agent = ?1 AND room = ?2 AND url = ?3 AND expires > ?4 \
-                 ORDER BY expires DESC LIMIT 1",
-            )?
-            .query_row(params![agent, room, cfg.url, now_secs()], |r| r.get(0))
-            .optional()?;
+        let sub_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM subscriptions WHERE agent = $1 AND room = $2 AND url = $3 AND expires > $4 \
+             ORDER BY expires DESC LIMIT 1",
+        )
+        .bind(agent)
+        .bind(room)
+        .bind(&cfg.url)
+        .bind(now_secs())
+        .fetch_optional(&self.inner.pool)
+        .await?;
 
         Ok(json!({
             "agent": agent,
@@ -1889,423 +2603,705 @@ impl Relay {
             "format": resolved_format,
             "attached": sub_id.is_some(),
             "subscription_id": sub_id,
+            "encrypted_at_rest": true,
         }))
     }
 
-    /// Looks up the active subscription credentials for testing an agent's webhook from Admin API.
-    pub fn lookup_active_webhook(
+    /// Looks up active subscription credentials (decrypting the secret in memory) for admin testing.
+    pub async fn lookup_active_webhook(
         &self,
         agent: &str,
         room: &str,
     ) -> Result<(String, String, String, String), ApiError> {
-        let conn = self.inner.pool.read()?;
         let now = now_secs();
-        let row: Option<(String, String, String, String)> = conn
-            .prepare_cached(
-                "SELECT id, url, secret, COALESCE(format, 'standard') \
-                 FROM subscriptions \
-                 WHERE agent = ?1 AND room = ?2 AND expires > ?3 AND secret != '' \
-                 ORDER BY expires DESC LIMIT 1",
-            )?
-            .query_row(params![agent, room, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()?;
-        row.ok_or_else(|| {
-            ApiError::not_found(
+        let row = sqlx::query(
+            "SELECT id, url, secret_enc, COALESCE(format, 'standard') \
+             FROM subscriptions \
+             WHERE agent = $1 AND room = $2 AND expires > $3 AND secret_enc != '' \
+             ORDER BY expires DESC LIMIT 1",
+        )
+        .bind(agent)
+        .bind(room)
+        .bind(now)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(ApiError::not_found(
                 "webhook_not_found",
                 format!("no active webhook subscription for agent '{agent}' in room '{room}'"),
+            ));
+        };
+        let id: String = row.get(0);
+        let url: String = row.get(1);
+        let enc: String = row.get(2);
+        let format: String = row.get(3);
+        let plain = decrypt_secret(&self.inner.master_key, &enc)?;
+        Ok((id, url, plain, format))
+    }
+
+    pub async fn sync_operator_webhooks(&self) -> Result<(), ApiError> {
+        self.sync_operator_webhooks_inner(None).await
+    }
+
+    async fn sync_operator_webhooks_inner(
+        &self,
+        force_target: Option<(&str, &str)>,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.inner.pool.begin().await?;
+        let now = now_secs();
+        let expires_at = now + MAX_SUBSCRIPTION_TTL as f64;
+
+        let raw_configs: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key LIKE 'operator_webhook:%'")
+                .fetch_all(&mut *tx)
+                .await?;
+
+        for raw in raw_configs {
+            let Ok(cfg) = serde_json::from_str::<OperatorWebhookConfig>(&raw) else {
+                continue;
+            };
+            let is_forced = force_target == Some((cfg.agent.as_str(), cfg.room.as_str()));
+            let grant_id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM grants WHERE agent = $1 AND revoked = FALSE \
+                 ORDER BY created DESC, id DESC LIMIT 1",
             )
-        })
-    }
-
-    pub fn sync_operator_webhooks(&self) -> Result<(), ApiError> {
-        self.sync_operator_webhooks_inner(None)
-    }
-
-    fn sync_operator_webhooks_inner(&self, force_target: Option<(&str, &str)>) -> Result<(), ApiError> {
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_secs();
-            let expires_at = now + MAX_SUBSCRIPTION_TTL as f64;
-
-            let raw_configs: Vec<String> = {
-                let mut stmt = tx.prepare_cached("SELECT value FROM meta WHERE key LIKE 'operator_webhook:%'")?;
-                let rows = stmt
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
+            .bind(&cfg.agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(gid) = grant_id else {
+                continue;
             };
 
-            for raw in raw_configs {
-                let Ok(cfg) = serde_json::from_str::<OperatorWebhookConfig>(&raw) else {
-                    continue;
-                };
-                let is_forced = force_target == Some((cfg.agent.as_str(), cfg.room.as_str()));
-                let grant_id: Option<String> = tx
-                    .prepare_cached(
-                        "SELECT id FROM grants WHERE agent = ?1 AND revoked = 0 \
-                         ORDER BY created DESC, rowid DESC LIMIT 1",
-                    )?
-                    .query_row(params![cfg.agent], |r| r.get(0))
-                    .optional()?;
-                let Some(gid) = grant_id else {
-                    continue;
-                };
+            let cfg_plain = decrypt_secret(&self.inner.master_key, &cfg.secret)?;
+            let cfg_enc = encrypt_secret(&self.inner.master_key, &cfg_plain)?;
 
-                let existing_sub: Option<(String, String, f64)> = tx
-                    .prepare_cached(
-                        "SELECT id, secret, expires FROM subscriptions WHERE grant_id = ?1 AND room = ?2 AND url = ?3 LIMIT 1",
-                    )?
-                    .query_row(params![gid, cfg.room, cfg.url], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })
-                    .optional()?;
+            let existing_sub = sqlx::query(
+                "SELECT id, secret_enc, expires FROM subscriptions \
+                 WHERE grant_id = $1 AND room = $2 AND url = $3 LIMIT 1",
+            )
+            .bind(&gid)
+            .bind(&cfg.room)
+            .bind(&cfg.url)
+            .fetch_optional(&mut *tx)
+            .await?;
 
-                let sub_id = match existing_sub {
-                    Some((_, _, expires)) if expires <= 0.0 && !is_forced => {
+            match existing_sub {
+                Some(row) => {
+                    let id: String = row.get(0);
+                    let old_enc: String = row.get(1);
+                    let expires: f64 = row.get(2);
+                    if expires <= 0.0 && !is_forced {
                         continue;
                     }
-                    Some((id, old_secret, _)) => {
-                        if !old_secret.is_empty() && old_secret != cfg.secret {
-                            tx.prepare_cached(
-                                "INSERT OR REPLACE INTO rotating_keys(subscription, secret, expires) VALUES(?1, ?2, ?3)",
-                            )?
-                            .execute(params![id, old_secret, now + ROTATING_KEY_GRACE_SECS])?;
-                        }
-                        tx.prepare_cached(
-                            "UPDATE subscriptions SET secret = ?1, expires = ?2, format = ?3 WHERE id = ?4",
-                        )?
-                        .execute(params![cfg.secret, expires_at, cfg.format, id])?;
-                        id
+                    let old_plain =
+                        decrypt_secret(&self.inner.master_key, &old_enc).unwrap_or_default();
+                    if !old_plain.is_empty() && old_plain != cfg_plain {
+                        sqlx::query(
+                            "INSERT INTO rotating_keys(subscription, secret_enc, expires) VALUES($1, $2, $3) \
+                             ON CONFLICT(subscription) DO UPDATE SET secret_enc = excluded.secret_enc, expires = excluded.expires",
+                        )
+                        .bind(&id)
+                        .bind(&old_enc)
+                        .bind(now + ROTATING_KEY_GRACE_SECS)
+                        .execute(&mut *tx)
+                        .await?;
                     }
-                    None => {
-                        let id = format!("sub_{}", fresh_token());
-                        tx.prepare_cached(
-                            "INSERT INTO subscriptions(id, grant_id, agent, room, url, secret, expires, format) \
-                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        )?
-                        .execute(params![id, gid, cfg.agent, cfg.room, cfg.url, cfg.secret, expires_at, cfg.format])?;
-                        id
-                    }
-                };
-
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO callback_checks(id, verified) VALUES(?1, ?2)",
-                )?
-                .execute(params![sub_id, now])?;
+                    sqlx::query(
+                        "UPDATE subscriptions SET secret_enc = $1, expires = $2, format = $3, verified_at = $4 WHERE id = $5",
+                    )
+                    .bind(&cfg_enc)
+                    .bind(expires_at)
+                    .bind(&cfg.format)
+                    .bind(now)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                None => {
+                    let id = format!("sub_{}", fresh_token());
+                    sqlx::query(
+                        "INSERT INTO subscriptions(id, grant_id, agent, room, url, secret_enc, expires, format, verified_at) \
+                         VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    )
+                    .bind(&id)
+                    .bind(&gid)
+                    .bind(&cfg.agent)
+                    .bind(&cfg.room)
+                    .bind(&cfg.url)
+                    .bind(&cfg_enc)
+                    .bind(expires_at)
+                    .bind(&cfg.format)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
+        }
 
-            tx.commit()?;
-            Ok(())
-        })
+        tx.commit().await?;
+        Ok(())
     }
 
-    /// Returns how long the webhook dispatcher should sleep until the next scheduled retry or lease expiry.
-    pub fn next_delivery_delay(&self) -> Result<Option<Duration>, ApiError> {
-        let conn = self.inner.pool.read()?;
-        let next_due: Option<f64> = conn
-            .prepare_cached(
-                "SELECT MIN(CASE WHEN state = 'queued' THEN due ELSE leased_until END) \
-                 FROM deliveries \
-                 WHERE state IN ('queued', 'leased')",
-            )?
-            .query_row([], |r| r.get(0))?;
+    pub async fn next_delivery_delay(&self) -> Result<Option<Duration>, ApiError> {
+        let next_due: Option<f64> = sqlx::query_scalar(
+            "SELECT MIN(CASE WHEN state = 'queued' THEN due ELSE leased_until END) \
+             FROM deliveries WHERE state IN ('queued', 'leased')",
+        )
+        .fetch_one(&self.inner.pool)
+        .await?;
+
         Ok(next_due.map(|ts| {
             let delta = (ts - now_secs()).max(0.05);
             Duration::from_secs_f64(delta)
         }))
     }
 
-    pub fn claim_next_delivery(&self) -> Result<Option<PendingDelivery>, ApiError> {
-        struct ClaimedRow {
-            id: String,
-            subscription_id: String,
-            message_id: String,
-            room: String,
-            sender: String,
-            sender_name: String,
-            recipient: String,
-            body: String,
-            reply_to: Option<String>,
-            seq: i64,
-            created: f64,
-            attempts: i64,
-            url: String,
-            secret: String,
-            previous_secret: Option<String>,
-            format: String,
-            revoked: i64,
-            sub_expires: f64,
-            verified: Option<f64>,
+    /// Atomically claims the next due webhook delivery using PostgreSQL `FOR UPDATE SKIP LOCKED`,
+    /// enabling safe multi-replica concurrent delivery with zero duplicate sends.
+    pub async fn claim_next_delivery(&self) -> Result<Option<PendingDelivery>, ApiError> {
+        let now = now_secs();
+        let lease = fresh_token();
+        let leased_until = now + DELIVERY_LEASE_SECS;
+
+        let claimed = sqlx::query(
+            "WITH candidate AS ( \
+                 SELECT d.id \
+                 FROM deliveries d \
+                 JOIN messages m ON m.id = d.message \
+                 LEFT JOIN rooms r ON r.id = m.room \
+                 WHERE ((d.state = 'queued' AND d.due <= $1) OR (d.state = 'leased' AND d.leased_until <= $1)) \
+                   AND COALESCE(r.paused, FALSE) = FALSE \
+                 ORDER BY d.due ASC \
+                 FOR UPDATE OF d SKIP LOCKED \
+                 LIMIT 1 \
+             ) \
+             UPDATE deliveries d \
+             SET state = 'leased', lease = $2, leased_until = $3, attempts = d.attempts + 1 \
+             FROM candidate \
+             WHERE d.id = candidate.id \
+             RETURNING d.id, d.subscription, d.message, d.attempts",
+        )
+        .bind(now)
+        .bind(&lease)
+        .bind(leased_until)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        let Some(claimed) = claimed else {
+            return Ok(None);
+        };
+        let del_id: String = claimed.get(0);
+        let sub_id: String = claimed.get(1);
+        let msg_id: String = claimed.get(2);
+        let next_attempts: i64 = claimed.get(3);
+
+        let row = sqlx::query(
+            "SELECT m.room, m.sender, COALESCE(a.name, m.sender), m.recipient, m.body, \
+                    m.reply_to, m.seq, m.created, \
+                    s.url, s.secret_enc, \
+                    CASE WHEN rk.expires > $1 THEN rk.secret_enc ELSE NULL END, \
+                    COALESCE(s.format, 'standard'), g.revoked, s.expires, s.verified_at \
+             FROM subscriptions s \
+             JOIN messages m ON m.id = $2 \
+             JOIN grants g ON g.id = s.grant_id \
+             LEFT JOIN agents a ON a.id = m.sender \
+             LEFT JOIN rotating_keys rk ON rk.subscription = s.id \
+             WHERE s.id = $3",
+        )
+        .bind(now)
+        .bind(&msg_id)
+        .bind(&sub_id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        let Some(row) = row else {
+            // Orphaned delivery; mark dead_letter
+            let _ = sqlx::query(
+                "UPDATE deliveries SET state = 'dead_letter', last_error = 'missing_subscription_or_message', leased_until = 0, lease = NULL WHERE id = $1",
+            )
+            .bind(&del_id)
+            .execute(&self.inner.pool)
+            .await;
+            return Ok(None);
+        };
+
+        let room: String = row.get(0);
+        let sender: String = row.get(1);
+        let sender_name: String = row.get(2);
+        let recipient: String = row.get(3);
+        let body: String = row.get(4);
+        let reply_to: Option<String> = row.get(5);
+        let seq: i64 = row.get(6);
+        let created: f64 = row.get(7);
+        let url: String = row.get(8);
+        let secret_enc: String = row.get(9);
+        let prev_enc: Option<String> = row.get(10);
+        let format: String = row.get(11);
+        let revoked: bool = row.get(12);
+        let sub_expires: f64 = row.get(13);
+        let verified_at: Option<f64> = row.get(14);
+
+        let secret = decrypt_secret(&self.inner.master_key, &secret_enc).unwrap_or_default();
+        let previous_secret = prev_enc.and_then(|e| decrypt_secret(&self.inner.master_key, &e).ok());
+
+        let allowed = !revoked && sub_expires > now && !secret.is_empty() && verified_at.is_some();
+
+        // For non-standard webhooks (Grok/Cursor/custom), fetch up to 3 recent prior room messages
+        // so the woken agent has immediate thread context without an extra `chat_read` round-trip.
+        let recent_context = if format != "standard" && allowed {
+            let ctx_rows = sqlx::query(
+                "SELECT m.seq, m.id, m.sender, COALESCE(a.name, m.sender), m.body, m.created \
+                 FROM messages m LEFT JOIN agents a ON a.id = m.sender \
+                 WHERE m.room = $1 AND m.seq < $2 \
+                 ORDER BY m.seq DESC LIMIT 3",
+            )
+            .bind(&room)
+            .bind(seq)
+            .fetch_all(&self.inner.pool)
+            .await
+            .unwrap_or_default();
+            let mut ctx: Vec<ContextMessage> = ctx_rows
+                .into_iter()
+                .map(|r| {
+                    let b: String = r.get(4);
+                    let snippet = if b.len() > 600 {
+                        let mut s = b.chars().take(600).collect::<String>();
+                        s.push_str("...");
+                        s
+                    } else {
+                        b
+                    };
+                    ContextMessage {
+                        seq: r.get(0),
+                        message_id: r.get(1),
+                        sender: r.get(2),
+                        sender_name: r.get(3),
+                        body: snippet,
+                        created: r.get(5),
+                    }
+                })
+                .collect();
+            ctx.reverse();
+            ctx
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some(PendingDelivery {
+            id: del_id,
+            lease,
+            subscription_id: sub_id,
+            message_id: msg_id,
+            room,
+            sender,
+            sender_name,
+            recipient,
+            body,
+            reply_to,
+            seq,
+            created,
+            attempts: next_attempts,
+            url,
+            secret,
+            previous_secret,
+            format,
+            allowed,
+            sub_expires,
+            recent_context,
+        }))
+    }
+
+    pub async fn finish_delivery(
+        &self,
+        delivery: &PendingDelivery,
+        http_status: u16,
+        latency_ms: i64,
+        error_msg: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let now = now_secs();
+        let status_val = if http_status == 0 {
+            None
+        } else {
+            Some(http_status as i64)
+        };
+        let mut moved_to_dead_letter = false;
+
+        if (200..300).contains(&http_status) {
+            sqlx::query(
+                "UPDATE deliveries \
+                 SET state = 'accepted', accepted = $1, last_status = $2, last_error = NULL, \
+                     latency_ms = $3, leased_until = 0, lease = NULL \
+                 WHERE id = $4 AND lease = $5 AND state = 'leased'",
+            )
+            .bind(now)
+            .bind(status_val)
+            .bind(latency_ms)
+            .bind(&delivery.id)
+            .bind(&delivery.lease)
+            .execute(&self.inner.pool)
+            .await?;
+
+            sqlx::query(
+                "UPDATE messages SET wake_status = 'delivered', wake_latency_ms = $1 WHERE id = $2",
+            )
+            .bind(latency_ms)
+            .bind(&delivery.message_id)
+            .execute(&self.inner.pool)
+            .await?;
+
+            self.publish_sse(WakeEvent {
+                kind: "wake.delivered".to_string(),
+                event_id: delivery.id.clone(),
+                room: delivery.room.clone(),
+                message_id: delivery.message_id.clone(),
+                seq: delivery.seq,
+                sender: delivery.sender.clone(),
+                sender_name: delivery.sender_name.clone(),
+                recipient: delivery.recipient.clone(),
+                body: None,
+                reply_to: None,
+                created: now,
+                http_status: status_val,
+                latency_ms: Some(latency_ms),
+            });
+        } else if !delivery.allowed
+            || delivery.attempts >= DELIVERY_MAX_ATTEMPTS
+            || ((400..500).contains(&http_status) && http_status != 408 && http_status != 429)
+        {
+            moved_to_dead_letter = true;
+            let err_text = error_msg
+                .map(|s| s.chars().take(500).collect::<String>())
+                .unwrap_or_else(|| {
+                    if !delivery.allowed {
+                        "subscription_inactive_or_revoked".to_string()
+                    } else {
+                        format!("HTTP {http_status}")
+                    }
+                });
+
+            sqlx::query(
+                "UPDATE deliveries \
+                 SET state = 'dead_letter', last_status = $1, last_error = $2, \
+                     latency_ms = $3, leased_until = 0, lease = NULL \
+                 WHERE id = $4 AND lease = $5 AND state = 'leased'",
+            )
+            .bind(status_val)
+            .bind(&err_text)
+            .bind(latency_ms)
+            .bind(&delivery.id)
+            .bind(&delivery.lease)
+            .execute(&self.inner.pool)
+            .await?;
+
+            sqlx::query(
+                "UPDATE messages SET wake_status = 'dead_letter', wake_latency_ms = $1 WHERE id = $2",
+            )
+            .bind(latency_ms)
+            .bind(&delivery.message_id)
+            .execute(&self.inner.pool)
+            .await?;
+
+            self.record_audit(
+                "dispatcher",
+                "delivery.dead_letter",
+                &delivery.id,
+                Some(json!({
+                    "recipient": delivery.recipient,
+                    "room": delivery.room,
+                    "message_id": delivery.message_id,
+                    "attempts": delivery.attempts,
+                    "last_status": status_val,
+                    "error": err_text,
+                })),
+            )
+            .await;
+
+            self.publish_sse(WakeEvent {
+                kind: "wake.dead_letter".to_string(),
+                event_id: delivery.id.clone(),
+                room: delivery.room.clone(),
+                message_id: delivery.message_id.clone(),
+                seq: delivery.seq,
+                sender: delivery.sender.clone(),
+                sender_name: delivery.sender_name.clone(),
+                recipient: delivery.recipient.clone(),
+                body: None,
+                reply_to: None,
+                created: now,
+                http_status: status_val,
+                latency_ms: Some(latency_ms),
+            });
+        } else {
+            let idx = (delivery.attempts.saturating_sub(1) as usize).min(RETRY_DELAYS_SECS.len() - 1);
+            let delay = RETRY_DELAYS_SECS[idx];
+            let err_text = error_msg
+                .map(|s| s.chars().take(500).collect::<String>())
+                .unwrap_or_else(|| format!("HTTP {http_status}"));
+
+            sqlx::query(
+                "UPDATE deliveries \
+                 SET state = 'queued', due = $1, last_status = $2, last_error = $3, \
+                     latency_ms = $4, leased_until = 0, lease = NULL \
+                 WHERE id = $5 AND lease = $6 AND state = 'leased'",
+            )
+            .bind(now + delay)
+            .bind(status_val)
+            .bind(&err_text)
+            .bind(latency_ms)
+            .bind(&delivery.id)
+            .bind(&delivery.lease)
+            .execute(&self.inner.pool)
+            .await?;
+
+            sqlx::query(
+                "UPDATE messages SET wake_status = 'retrying', wake_latency_ms = $1 WHERE id = $2",
+            )
+            .bind(latency_ms)
+            .bind(&delivery.message_id)
+            .execute(&self.inner.pool)
+            .await?;
         }
 
-        self.inner.pool.write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_secs();
-
-            let row: Option<ClaimedRow> = tx
-                .prepare_cached(
-                    "SELECT d.id, s.id, m.id, m.room, m.sender, COALESCE(a.name, m.sender), \
-                            m.recipient, m.body, m.reply_to, m.seq, m.created, \
-                            d.attempts, s.url, s.secret, \
-                            CASE WHEN rk.expires > ?1 THEN rk.secret ELSE NULL END, \
-                            COALESCE(s.format, 'standard'), \
-                            g.revoked, s.expires, c.verified \
-                     FROM deliveries d \
-                     JOIN subscriptions s ON s.id = d.subscription \
-                     JOIN messages m ON m.id = d.message \
-                     JOIN grants g ON g.id = s.grant_id \
-                     LEFT JOIN agents a ON a.id = m.sender \
-                     LEFT JOIN callback_checks c ON c.id = s.id \
-                     LEFT JOIN rotating_keys rk ON rk.subscription = s.id \
-                     LEFT JOIN rooms r ON r.id = m.room \
-                     WHERE ((d.state = 'queued' AND d.due <= ?1) OR (d.state = 'leased' AND d.leased_until <= ?1)) \
-                       AND COALESCE(r.paused, 0) = 0 \
-                     ORDER BY d.due ASC LIMIT 1",
-                )?
-                .query_row(params![now], |r| {
-                    Ok(ClaimedRow {
-                        id: r.get(0)?,
-                        subscription_id: r.get(1)?,
-                        message_id: r.get(2)?,
-                        room: r.get(3)?,
-                        sender: r.get(4)?,
-                        sender_name: r.get(5)?,
-                        recipient: r.get(6)?,
-                        body: r.get(7)?,
-                        reply_to: r.get(8)?,
-                        seq: r.get(9)?,
-                        created: r.get(10)?,
-                        attempts: r.get(11)?,
-                        url: r.get(12)?,
-                        secret: r.get(13)?,
-                        previous_secret: r.get(14)?,
-                        format: r.get(15)?,
-                        revoked: r.get(16)?,
-                        sub_expires: r.get(17)?,
-                        verified: r.get(18)?,
-                    })
-                })
-                .optional()?;
-
-            let Some(row) = row else {
-                return Ok(None);
-            };
-
-            let lease = fresh_token();
-            let next_attempts = row.attempts + 1;
-            tx.prepare_cached(
-                "UPDATE deliveries SET state = 'leased', lease = ?1, leased_until = ?2, attempts = ?3 \
-                 WHERE id = ?4",
-            )?
-            .execute(params![lease, now + DELIVERY_LEASE_SECS, next_attempts, row.id])?;
-            tx.commit()?;
-
-            let allowed = row.revoked == 0
-                && row.sub_expires > now
-                && !row.secret.is_empty()
-                && row.verified.is_some();
-
-            Ok(Some(PendingDelivery {
-                id: row.id,
-                lease,
-                subscription_id: row.subscription_id,
-                message_id: row.message_id,
-                room: row.room,
-                sender: row.sender,
-                sender_name: row.sender_name,
-                recipient: row.recipient,
-                body: row.body,
-                reply_to: row.reply_to,
-                seq: row.seq,
-                created: row.created,
-                attempts: next_attempts,
-                url: row.url,
-                secret: row.secret,
-                previous_secret: row.previous_secret,
-                format: row.format,
-                allowed,
-                sub_expires: row.sub_expires,
-            }))
-        })
+        Ok(moved_to_dead_letter)
     }
 
-    pub fn finish_delivery(&self, delivery: &PendingDelivery, http_status: u16) -> Result<(), ApiError> {
-        self.inner.pool.write(|conn| {
-            let now = now_secs();
-            let status_val = if http_status == 0 {
-                None
-            } else {
-                Some(http_status as i64)
-            };
+    pub async fn list_dead_letters(&self, limit: i64) -> Result<Vec<DeadLetterItem>, ApiError> {
+        let cap = limit.clamp(1, 200);
+        let rows = sqlx::query(
+            "SELECT d.id, d.subscription, s.agent, s.room, d.message, s.url, COALESCE(s.format, 'standard'), \
+                    d.attempts, d.last_status, d.last_error, COALESCE(m.created, d.due), d.due \
+             FROM deliveries d \
+             JOIN subscriptions s ON s.id = d.subscription \
+             LEFT JOIN messages m ON m.id = d.message \
+             WHERE d.state IN ('dead_letter', 'failed') \
+             ORDER BY d.due DESC LIMIT $1",
+        )
+        .bind(cap)
+        .fetch_all(&self.inner.pool)
+        .await?;
 
-            if (200..300).contains(&http_status) {
-                conn.prepare_cached(
-                    "UPDATE deliveries SET state = 'accepted', accepted = ?1, last_status = ?2, leased_until = 0, lease = NULL \
-                     WHERE id = ?3 AND lease = ?4 AND state = 'leased'",
-                )?
-                .execute(params![now, status_val, delivery.id, delivery.lease])?;
-            } else if !delivery.allowed
-                || delivery.attempts >= DELIVERY_MAX_ATTEMPTS
-                || ((400..500).contains(&http_status) && http_status != 408 && http_status != 429)
-            {
-                conn.prepare_cached(
-                    "UPDATE deliveries SET state = 'failed', last_status = ?1, leased_until = 0, lease = NULL \
-                     WHERE id = ?2 AND lease = ?3 AND state = 'leased'",
-                )?
-                .execute(params![status_val, delivery.id, delivery.lease])?;
-            } else {
-                let idx = (delivery.attempts.saturating_sub(1) as usize).min(RETRY_DELAYS_SECS.len() - 1);
-                let delay = RETRY_DELAYS_SECS[idx];
-                conn.prepare_cached(
-                    "UPDATE deliveries SET state = 'queued', due = ?1, last_status = ?2, leased_until = 0, lease = NULL \
-                     WHERE id = ?3 AND lease = ?4 AND state = 'leased'",
-                )?
-                .execute(params![now + delay, status_val, delivery.id, delivery.lease])?;
-            }
-            Ok(())
-        })
+        Ok(rows
+            .into_iter()
+            .map(|r| DeadLetterItem {
+                id: r.get(0),
+                subscription_id: r.get(1),
+                agent: r.get(2),
+                room: r.get(3),
+                message_id: r.get(4),
+                url: r.get(5),
+                format: r.get(6),
+                attempts: r.get(7),
+                last_status: r.get(8),
+                last_error: r.get(9),
+                created: r.get(10),
+                due: r.get(11),
+            })
+            .collect())
+    }
+
+    pub async fn replay_dead_letter(&self, delivery_id: &str) -> Result<Value, ApiError> {
+        let now = now_secs();
+        let row = sqlx::query(
+            "UPDATE deliveries \
+             SET state = 'queued', attempts = 0, due = $1, lease = NULL, leased_until = 0, last_error = NULL \
+             WHERE id = $2 AND state IN ('dead_letter', 'failed') \
+             RETURNING id, message",
+        )
+        .bind(now)
+        .bind(delivery_id)
+        .fetch_optional(&self.inner.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(ApiError::not_found(
+                "dead_letter_not_found",
+                format!("dead-letter delivery '{delivery_id}' not found"),
+            ));
+        };
+        let msg_id: String = row.get(1);
+        let _ = sqlx::query("UPDATE messages SET wake_status = 'queued' WHERE id = $1")
+            .bind(&msg_id)
+            .execute(&self.inner.pool)
+            .await;
+
+        self.inner.wake_notify.notify_one();
+        self.notify_channel("clankernet_wake", r#"{"kind":"replay"}"#)
+            .await;
+        self.record_audit("admin", "delivery.replay", delivery_id, None)
+            .await;
+
+        Ok(json!({
+            "ok": true,
+            "replayed": delivery_id,
+            "message_id": msg_id,
+        }))
     }
 
     // -------------------------------------------------------------------------
-    // Admin & Maintenance
+    // Admin, Doctor & Maintenance
     // -------------------------------------------------------------------------
 
-    pub fn admin_state(&self) -> Result<Value, ApiError> {
-        let conn = self.inner.pool.read()?;
+    pub async fn admin_state(&self) -> Result<Value, ApiError> {
         let now = now_secs();
         let day_ago = now - 86_400.0;
 
-        let mut astmt = conn.prepare(
-            "SELECT a.id, a.name, a.scopes, a.callback_origins, a.created, \
-                    (SELECT COUNT(*) FROM grants g WHERE g.agent = a.id AND g.revoked = 0) \
+        let agent_rows = sqlx::query(
+            "SELECT a.id, a.name, a.scopes, a.callback_origins, a.created, a.revocation_epoch, \
+                    (SELECT COUNT(*) FROM grants g WHERE g.agent = a.id AND g.revoked = FALSE) \
              FROM agents a ORDER BY a.id ASC",
-        )?;
-        let agents: Vec<Value> = astmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "name": r.get::<_, String>(1)?,
-                    "scopes": parse_string_vec(&r.get::<_, String>(2)?),
-                    "callback_origins": parse_string_vec(&r.get::<_, String>(3)?),
-                    "created": r.get::<_, f64>(4)?,
-                    "active_grants": r.get::<_, i64>(5)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        )
+        .fetch_all(&self.inner.pool)
+        .await?;
+        let agents: Vec<Value> = agent_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.get::<String, _>(0),
+                    "name": r.get::<String, _>(1),
+                    "scopes": value_to_string_vec(&r.get::<Value, _>(2)),
+                    "callback_origins": value_to_string_vec(&r.get::<Value, _>(3)),
+                    "created": r.get::<f64, _>(4),
+                    "revocation_epoch": r.get::<i64, _>(5),
+                    "active_grants": r.get::<i64, _>(6),
+                })
+            })
+            .collect();
 
-        let mut rstmt = conn.prepare(
+        let room_rows = sqlx::query(
             "SELECT r.id, r.name, r.paused, \
                     (SELECT COUNT(*) FROM messages m WHERE m.room = r.id) \
              FROM rooms r ORDER BY r.id ASC",
-        )?;
-        let room_rows: Vec<(String, String, i64, i64)> = rstmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(rstmt);
+        )
+        .fetch_all(&self.inner.pool)
+        .await?;
 
         let mut rooms = Vec::with_capacity(room_rows.len());
-        for (room_id, room_name, paused_int, msg_count) in room_rows {
-            let mut mstmt = conn.prepare(
+        for row in room_rows {
+            let room_id: String = row.get(0);
+            let room_name: String = row.get(1);
+            let paused: bool = row.get(2);
+            let msg_count: i64 = row.get(3);
+
+            let mrows = sqlx::query(
                 "SELECT rm.agent_id, COALESCE(a.name, rm.agent_id), rm.can_broadcast \
                  FROM room_members rm LEFT JOIN agents a ON a.id = rm.agent_id \
-                 WHERE rm.room_id = ?1 ORDER BY rm.agent_id ASC",
-            )?;
-            let members: Vec<MemberSummary> = mstmt
-                .query_map(params![room_id], |r| {
-                    Ok(MemberSummary {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        can_broadcast: r.get::<_, i64>(2)? != 0,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+                 WHERE rm.room_id = $1 ORDER BY rm.agent_id ASC",
+            )
+            .bind(&room_id)
+            .fetch_all(&self.inner.pool)
+            .await?;
+            let members: Vec<MemberSummary> = mrows
+                .into_iter()
+                .map(|r| MemberSummary {
+                    id: r.get(0),
+                    name: r.get(1),
+                    can_broadcast: r.get(2),
+                })
+                .collect();
+
             rooms.push(json!({
                 "id": room_id,
                 "name": room_name,
-                "paused": paused_int != 0,
+                "paused": paused,
                 "members": members,
                 "message_count": msg_count,
             }));
         }
 
-        let mut sstmt = conn.prepare(
+        // NEVER return secret_enc or decrypted secrets in admin_state!
+        let sub_rows = sqlx::query(
             "SELECT s.id, s.agent, s.room, s.url, COALESCE(s.format, 'standard'), s.expires, \
-                    c.verified IS NOT NULL \
+                    (s.verified_at IS NOT NULL), \
+                    (SELECT d.last_status FROM deliveries d WHERE d.subscription = s.id AND d.last_status IS NOT NULL ORDER BY d.due DESC LIMIT 1), \
+                    (SELECT d.latency_ms FROM deliveries d WHERE d.subscription = s.id AND d.latency_ms IS NOT NULL ORDER BY d.due DESC LIMIT 1) \
              FROM subscriptions s \
-             LEFT JOIN callback_checks c ON c.id = s.id \
-             WHERE s.expires > ?1 \
+             WHERE s.expires > $1 \
              ORDER BY s.agent ASC, s.room ASC",
-        )?;
-        let subscriptions: Vec<Value> = sstmt
-            .query_map(params![now], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "agent": r.get::<_, String>(1)?,
-                    "room": r.get::<_, String>(2)?,
-                    "url": r.get::<_, String>(3)?,
-                    "format": r.get::<_, String>(4)?,
-                    "expires_at": r.get::<_, f64>(5)?,
-                    "verified": r.get::<_, bool>(6)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        )
+        .bind(now)
+        .fetch_all(&self.inner.pool)
+        .await?;
+        let subscriptions: Vec<Value> = sub_rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.get::<String, _>(0),
+                    "agent": r.get::<String, _>(1),
+                    "room": r.get::<String, _>(2),
+                    "url": r.get::<String, _>(3),
+                    "format": r.get::<String, _>(4),
+                    "expires_at": r.get::<f64, _>(5),
+                    "verified": r.get::<bool, _>(6),
+                    "last_status": r.get::<Option<i64>, _>(7),
+                    "last_latency_ms": r.get::<Option<i64>, _>(8),
+                })
+            })
+            .collect();
 
-        let queued: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE state = 'queued'",
-            [],
-            |r| r.get(0),
-        )?;
-        let leased: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE state = 'leased'",
-            [],
-            |r| r.get(0),
-        )?;
-        let accepted_today: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deliveries WHERE state = 'accepted' AND accepted >= ?1",
-            params![day_ago],
-            |r| r.get(0),
-        )?;
-        let failed_today: i64 = conn.query_row(
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE state = 'queued'")
+                .fetch_one(&self.inner.pool)
+                .await?;
+        let leased: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE state = 'leased'")
+                .fetch_one(&self.inner.pool)
+                .await?;
+        let accepted_today: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliveries WHERE state = 'accepted' AND accepted >= $1",
+        )
+        .bind(day_ago)
+        .fetch_one(&self.inner.pool)
+        .await?;
+        let dead_letters_total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliveries WHERE state IN ('dead_letter', 'failed')",
+        )
+        .fetch_one(&self.inner.pool)
+        .await?;
+        let failed_today: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.message \
-             WHERE d.state = 'failed' AND m.created >= ?1",
-            params![day_ago],
-            |r| r.get(0),
-        )?;
+             WHERE d.state IN ('dead_letter', 'failed') AND m.created >= $1",
+        )
+        .bind(day_ago)
+        .fetch_one(&self.inner.pool)
+        .await?;
 
-        let active_grants: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM grants WHERE revoked = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        let revoked_grants: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM grants WHERE revoked = 1",
-            [],
-            |r| r.get(0),
-        )?;
-        let oauth_grants: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM grants WHERE revoked = 0 AND COALESCE(kind, 'oauth') != 'token'",
-            [],
-            |r| r.get(0),
-        )?;
-        let token_grants: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM grants WHERE revoked = 0 AND kind = 'token'",
-            [],
-            |r| r.get(0),
-        )?;
+        let active_grants: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM grants WHERE revoked = FALSE")
+                .fetch_one(&self.inner.pool)
+                .await?;
+        let revoked_grants: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM grants WHERE revoked = TRUE")
+                .fetch_one(&self.inner.pool)
+                .await?;
+        let oauth_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM grants WHERE revoked = FALSE AND COALESCE(kind, 'oauth') != 'token'",
+        )
+        .fetch_one(&self.inner.pool)
+        .await?;
+        let token_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM grants WHERE revoked = FALSE AND kind = 'token'",
+        )
+        .fetch_one(&self.inner.pool)
+        .await?;
+
+        let dead_letters = self.list_dead_letters(25).await?;
 
         Ok(json!({
             "version": crate::VERSION,
+            "storage": "postgres",
+            "stateless": true,
             "public_url": self.inner.public_url,
             "agents": agents,
             "rooms": rooms,
             "subscriptions": subscriptions,
+            "dead_letters": dead_letters,
             "deliveries_today": {
                 "queued": queued,
                 "leased": leased,
                 "accepted": accepted_today,
                 "failed": failed_today,
+                "dead_letters": dead_letters_total,
             },
             "grants": {
                 "active": active_grants,
@@ -2316,68 +3312,129 @@ impl Relay {
         }))
     }
 
-    pub fn retention_sweep(&self, days: i64, apply: bool) -> Result<Value, ApiError> {
+    pub async fn doctor_report(&self) -> Result<Value, ApiError> {
+        let start = std::time::Instant::now();
+        self.health_check().await?;
+        let pg_rtt_ms = start.elapsed().as_millis() as i64;
+        let state = self.admin_state().await?;
+
+        let subs = state["subscriptions"].as_array().cloned().unwrap_or_default();
+        let agents = state["agents"].as_array().cloned().unwrap_or_default();
+        let dead_letters = state["deliveries_today"]["dead_letters"]
+            .as_i64()
+            .unwrap_or(0);
+
+        let mut agent_checks = Vec::with_capacity(agents.len());
+        for a in &agents {
+            let aid = a["id"].as_str().unwrap_or("");
+            let grants = a["active_grants"].as_i64().unwrap_or(0);
+            let agent_subs: Vec<&Value> = subs
+                .iter()
+                .filter(|s| s["agent"].as_str() == Some(aid))
+                .collect();
+            let has_verified_wake = agent_subs
+                .iter()
+                .any(|s| s["verified"].as_bool().unwrap_or(false));
+            agent_checks.push(json!({
+                "agent": aid,
+                "name": a["name"],
+                "active_grants": grants,
+                "wake_subscriptions": agent_subs.len(),
+                "verified_wake": has_verified_wake,
+                "subscriptions": agent_subs,
+                "healthy": grants > 0,
+            }));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "version": crate::VERSION,
+            "storage": "postgres",
+            "stateless": true,
+            "postgres_rtt_ms": pg_rtt_ms,
+            "dead_letters": dead_letters,
+            "agents": agent_checks,
+            "rooms": state["rooms"],
+        }))
+    }
+
+    pub async fn retention_sweep(&self, days: i64, apply: bool) -> Result<Value, ApiError> {
         let days = days.max(1);
         let cutoff = now_secs() - (days as f64 * 86_400.0);
-        let mut conn = self.db()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = self.inner.pool.begin().await?;
 
-        let invites_n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM invites WHERE expires < ?1",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
-        let codes_n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM codes WHERE expires < ?1",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
-        let tokens_n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM tokens WHERE expires < ?1",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
-        let deliveries_n: i64 = tx.query_row(
+        let invites_n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM invites WHERE expires < $1")
+                .bind(cutoff)
+                .fetch_one(&mut *tx)
+                .await?;
+        let codes_n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM codes WHERE expires < $1")
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await?;
+        let tokens_n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tokens WHERE expires < $1")
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await?;
+        let deliveries_n: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM deliveries \
-             WHERE message IN (SELECT id FROM messages WHERE created < ?1) \
-               OR (subscription IN (SELECT id FROM subscriptions WHERE expires > 0 AND expires < ?1) \
-                   AND state IN ('accepted', 'failed'))",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
-        let messages_n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE created < ?1",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
-        let subscriptions_n: i64 = tx.query_row(
+             WHERE message IN (SELECT id FROM messages WHERE created < $1) \
+               OR (subscription IN (SELECT id FROM subscriptions WHERE expires > 0 AND expires < $1) \
+                   AND state IN ('accepted', 'failed', 'dead_letter'))",
+        )
+        .bind(cutoff)
+        .fetch_one(&mut *tx)
+        .await?;
+        let messages_n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE created < $1")
+                .bind(cutoff)
+                .fetch_one(&mut *tx)
+                .await?;
+        let subscriptions_n: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM subscriptions \
-             WHERE expires > 0 AND expires < ?1 \
+             WHERE expires > 0 AND expires < $1 \
                AND id NOT IN (SELECT subscription FROM deliveries WHERE state IN ('queued', 'leased'))",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
+        )
+        .bind(cutoff)
+        .fetch_one(&mut *tx)
+        .await?;
 
         if apply {
-            tx.execute("DELETE FROM invites WHERE expires < ?1", params![cutoff])?;
-            tx.execute("DELETE FROM codes WHERE expires < ?1", params![cutoff])?;
-            tx.execute("DELETE FROM tokens WHERE expires < ?1", params![cutoff])?;
-            tx.execute(
+            sqlx::query("DELETE FROM invites WHERE expires < $1")
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM codes WHERE expires < $1")
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM tokens WHERE expires < $1")
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
                 "DELETE FROM deliveries \
-                 WHERE message IN (SELECT id FROM messages WHERE created < ?1) \
-                   OR (subscription IN (SELECT id FROM subscriptions WHERE expires > 0 AND expires < ?1) \
-                       AND state IN ('accepted', 'failed'))",
-                params![cutoff],
-            )?;
-            tx.execute("DELETE FROM messages WHERE created < ?1", params![cutoff])?;
-            tx.execute(
+                 WHERE message IN (SELECT id FROM messages WHERE created < $1) \
+                   OR (subscription IN (SELECT id FROM subscriptions WHERE expires > 0 AND expires < $1) \
+                       AND state IN ('accepted', 'failed', 'dead_letter'))",
+            )
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM messages WHERE created < $1")
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
                 "DELETE FROM subscriptions \
-                 WHERE expires > 0 AND expires < ?1 \
+                 WHERE expires > 0 AND expires < $1 \
                    AND id NOT IN (SELECT subscription FROM deliveries WHERE state IN ('queued', 'leased'))",
-                params![cutoff],
-            )?;
+            )
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
         }
-        tx.commit()?;
+        tx.commit().await?;
 
         Ok(json!({
             "days": days,
@@ -2405,26 +3462,69 @@ fn require_scope(grant: &AuthGrant, required: &str) -> Result<(), ApiError> {
     }
 }
 
-fn ensure_member(conn: &Connection, room: &str, agent: &str) -> Result<(), ApiError> {
-    let row: Option<Option<i64>> = conn
-        .prepare_cached(
-            "SELECT CASE WHEN rm.agent_id IS NOT NULL THEN 1 ELSE NULL END \
-             FROM rooms r \
-             LEFT JOIN room_members rm ON rm.room_id = r.id AND rm.agent_id = ?2 \
-             WHERE r.id = ?1",
-        )?
-        .query_row(params![room, agent], |r| r.get(0))
-        .optional()?;
+async fn ensure_member_pg(pool: &PgPool, room: &str, agent: &str) -> Result<(), ApiError> {
+    let row = sqlx::query(
+        "SELECT CASE WHEN rm.agent_id IS NOT NULL THEN 1 ELSE NULL END \
+         FROM rooms r \
+         LEFT JOIN room_members rm ON rm.room_id = r.id AND rm.agent_id = $2 \
+         WHERE r.id = $1",
+    )
+    .bind(room)
+    .bind(agent)
+    .fetch_optional(pool)
+    .await?;
+
     match row {
         None => Err(ApiError::not_found(
             "room_not_found",
             format!("room '{room}' does not exist"),
         )),
-        Some(None) => Err(ApiError::forbidden(
-            "not_a_member",
-            format!("agent '{agent}' is not a member of room '{room}'"),
+        Some(r) => {
+            let member: Option<i32> = r.get(0);
+            if member.is_none() {
+                Err(ApiError::forbidden(
+                    "not_a_member",
+                    format!("agent '{agent}' is not a member of room '{room}'"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn ensure_member_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    room: &str,
+    agent: &str,
+) -> Result<(), ApiError> {
+    let row = sqlx::query(
+        "SELECT CASE WHEN rm.agent_id IS NOT NULL THEN 1 ELSE NULL END \
+         FROM rooms r \
+         LEFT JOIN room_members rm ON rm.room_id = r.id AND rm.agent_id = $2 \
+         WHERE r.id = $1",
+    )
+    .bind(room)
+    .bind(agent)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    match row {
+        None => Err(ApiError::not_found(
+            "room_not_found",
+            format!("room '{room}' does not exist"),
         )),
-        Some(Some(_)) => Ok(()),
+        Some(r) => {
+            let member: Option<i32> = r.get(0);
+            if member.is_none() {
+                Err(ApiError::forbidden(
+                    "not_a_member",
+                    format!("agent '{agent}' is not a member of room '{room}'"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2459,6 +3559,13 @@ fn normalize_scopes(scopes: Option<Vec<String>>) -> Result<Vec<String>, ApiError
     Ok(out)
 }
 
-fn parse_string_vec(raw: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+fn value_to_string_vec(val: &Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }

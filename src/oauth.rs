@@ -154,7 +154,6 @@ fn html_response(status: StatusCode, body: String) -> Response {
 }
 
 fn percent_decode_form_component(s: &str) -> String {
-    // RFC 6749 §2.3.1 requires application/x-www-form-urlencoded decoding for Basic auth credentials.
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -299,7 +298,6 @@ fn verify_client_auth(client: &OAuthClient, creds: &ClientCredentials) -> Result
     }
 }
 
-/// RFC 9728 OAuth Protected Resource Metadata.
 pub async fn protected_resource_metadata(State(relay): State<Relay>) -> Json<Value> {
     let issuer = issuer_url(&relay);
     let resource = resource_url(&relay);
@@ -312,7 +310,6 @@ pub async fn protected_resource_metadata(State(relay): State<Relay>) -> Json<Val
     }))
 }
 
-/// RFC 8414 OAuth Authorization Server Metadata (and OpenID Connect discovery alias).
 pub async fn authorization_server_metadata(State(relay): State<Relay>) -> Json<Value> {
     let issuer = issuer_url(&relay);
     Json(json!({
@@ -332,13 +329,15 @@ pub async fn authorization_server_metadata(State(relay): State<Relay>) -> Json<V
     }))
 }
 
-/// RFC 7591 Dynamic Client Registration.
 pub async fn register_client(
     State(relay): State<Relay>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let obj = body.as_object().ok_or_else(|| {
-        ApiError::bad_request("invalid_client_metadata", "request body must be a JSON object")
+        ApiError::bad_request(
+            "invalid_client_metadata",
+            "request body must be a JSON object",
+        )
     })?;
 
     let raw_redirects = obj
@@ -402,7 +401,10 @@ pub async fn register_client(
             }
             list
         }
-        None => vec!["authorization_code".to_string(), "refresh_token".to_string()],
+        None => vec![
+            "authorization_code".to_string(),
+            "refresh_token".to_string(),
+        ],
     };
 
     let response_types: Vec<String> = match obj.get("response_types") {
@@ -454,7 +456,7 @@ pub async fn register_client(
         secret_hash,
         created: now,
     };
-    relay.save_oauth_client(&client)?;
+    relay.save_oauth_client(&client).await?;
 
     let mut resp = json!({
         "client_id": client_id,
@@ -473,7 +475,6 @@ pub async fn register_client(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-/// Stateless OAuth 2.1 authorization prompt (`GET /oauth/authorize`).
 pub async fn authorize_get(
     State(relay): State<Relay>,
     Query(params): Query<HashMap<String, String>>,
@@ -560,7 +561,7 @@ pub async fn authorize_get(
     let is_cimd_candidate = client_id.starts_with("https://")
         || (relay.development() && client_id.starts_with("http://127.0.0.1"));
 
-    let mut client = match relay.get_oauth_client(client_id)? {
+    let mut client = match relay.get_oauth_client(client_id).await? {
         Some(c) => c,
         None if is_cimd_candidate => {
             let fetched = webhooks::verify_cimd(
@@ -570,7 +571,7 @@ pub async fn authorize_get(
                 relay.development(),
             )
             .await?;
-            relay.save_oauth_client(&fetched)?;
+            relay.save_oauth_client(&fetched).await?;
             fetched
         }
         None => {
@@ -583,7 +584,6 @@ pub async fn authorize_get(
 
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         if client.kind == "cimd" && is_cimd_candidate {
-            // Re-fetch CIMD metadata once to pick up rotated/added redirect URIs.
             let refreshed = webhooks::verify_cimd(
                 relay.egress_client(),
                 client_id,
@@ -591,7 +591,7 @@ pub async fn authorize_get(
                 relay.development(),
             )
             .await?;
-            relay.save_oauth_client(&refreshed)?;
+            relay.save_oauth_client(&refreshed).await?;
             client = refreshed;
         } else {
             return Err(ApiError::bad_request(
@@ -623,7 +623,6 @@ pub async fn authorize_get(
     Ok(html_response(StatusCode::OK, html))
 }
 
-/// Stateless OAuth 2.1 authorization submission (`POST /oauth/authorize`).
 pub async fn authorize_post(
     State(relay): State<Relay>,
     Form(form): Form<HashMap<String, String>>,
@@ -632,7 +631,9 @@ pub async fn authorize_post(
         .get("request")
         .map(String::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("invalid_request", "missing authorization state token"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_request", "missing authorization state token")
+        })?;
 
     let auth_state: AuthorizeState = crypto::open_stateless(relay.signing_key(), state_token)?;
     if auth_state.exp <= crypto::now_secs() {
@@ -669,20 +670,22 @@ pub async fn authorize_post(
     }))
     .map_err(|_| ApiError::internal("failed to serialize authorization code payload"))?;
 
-    let (code, _agent, _granted) =
-        match relay.consume_invite_create_code(invitation, &scopes, &payload_json) {
-            Ok(res) => res,
-            Err(err) => {
-                let html = ui::render_authorize_page(
-                    &auth_state.client_name,
-                    &auth_state.client_id,
-                    &scopes,
-                    state_token,
-                    Some(&err.description),
-                );
-                return Ok(html_response(StatusCode::BAD_REQUEST, html));
-            }
-        };
+    let (code, _agent, _granted) = match relay
+        .consume_invite_create_code(invitation, &scopes, &payload_json)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let html = ui::render_authorize_page(
+                &auth_state.client_name,
+                &auth_state.client_id,
+                &scopes,
+                state_token,
+                Some(&err.description),
+            );
+            return Ok(html_response(StatusCode::BAD_REQUEST, html));
+        }
+    };
 
     let mut target = Url::parse(&auth_state.redirect_uri).map_err(|_| {
         ApiError::bad_request("invalid_request", "stored redirect_uri is invalid")
@@ -699,7 +702,6 @@ pub async fn authorize_post(
     Ok(Redirect::to(target.as_str()).into_response())
 }
 
-/// OAuth 2.1 token endpoint (`POST /oauth/token`).
 pub async fn token(
     State(relay): State<Relay>,
     headers: HeaderMap,
@@ -728,8 +730,8 @@ pub async fn token(
                 ));
             }
 
-            let (agent, payload_json) = relay.exchange_auth_code(code)?;
-            let payload: AuthCodePayload = serde_json::from_str(&payload_json).map_err(|_| {
+            let (agent, payload_val) = relay.exchange_auth_code(code).await?;
+            let payload: AuthCodePayload = serde_json::from_value(payload_val).map_err(|_| {
                 ApiError::internal("stored authorization code payload is corrupt")
             })?;
 
@@ -745,11 +747,16 @@ pub async fn token(
             }
 
             let client = relay
-                .get_oauth_client(req_client_id)?
+                .get_oauth_client(req_client_id)
+                .await?
                 .ok_or_else(|| ApiError::unauthorized("invalid_client", "unknown client_id"))?;
             verify_client_auth(&client, &creds)?;
 
-            if let Some(redirect) = params.get("redirect_uri").map(String::as_str).filter(|s| !s.is_empty()) {
+            if let Some(redirect) = params
+                .get("redirect_uri")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 if redirect != payload.redirect_uri {
                     return Err(ApiError::bad_request(
                         "invalid_grant",
@@ -759,7 +766,11 @@ pub async fn token(
             }
 
             let default_resource = resource_url(&relay);
-            if let Some(res) = params.get("resource").map(String::as_str).filter(|s| !s.is_empty()) {
+            if let Some(res) = params
+                .get("resource")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 if normalize_resource(res) != normalize_resource(&payload.resource)
                     || normalize_resource(res) != normalize_resource(&default_resource)
                 {
@@ -778,7 +789,9 @@ pub async fn token(
                 ));
             }
 
-            let tokens = relay.issue_oauth_tokens(&agent, &payload.client_id, &payload.scopes)?;
+            let tokens = relay
+                .issue_oauth_tokens(&agent, &payload.client_id, &payload.scopes)
+                .await?;
             Ok(Json(tokens))
         }
         "refresh_token" => {
@@ -794,54 +807,36 @@ pub async fn token(
                 .ok_or_else(ApiError::invalid_client_missing)?;
 
             let client = relay
-                .get_oauth_client(req_client_id)?
+                .get_oauth_client(req_client_id)
+                .await?
                 .ok_or_else(|| ApiError::unauthorized("invalid_client", "unknown client_id"))?;
             verify_client_auth(&client, &creds)?;
 
-            let tokens = relay.rotate_refresh_token(refresh_token, req_client_id)?;
+            let tokens = relay
+                .rotate_refresh_token(refresh_token, req_client_id)
+                .await?;
             Ok(Json(tokens))
         }
-        "" => Err(ApiError::bad_request(
-            "invalid_request",
-            "missing grant_type",
-        )),
         other => Err(ApiError::bad_request(
             "unsupported_grant_type",
-            format!("unsupported grant_type '{other}'; use 'authorization_code' or 'refresh_token'"),
+            format!("unsupported grant_type '{other}'"),
         )),
     }
 }
 
-/// RFC 7009 token revocation endpoint (`POST /oauth/revoke`).
 pub async fn revoke(
     State(relay): State<Relay>,
     headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let creds = extract_client_credentials(&headers, &params)?;
-    let token = params
-        .get("token")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::bad_request("invalid_request", "missing token"))?;
-
-    if let Some(ref client_id) = creds.client_id {
-        let client = relay
-            .get_oauth_client(client_id)?
-            .ok_or_else(|| ApiError::unauthorized("invalid_client", "unknown client_id"))?;
-        verify_client_auth(&client, &creds)?;
+    if let Some(ref cid) = creds.client_id {
+        if let Some(client) = relay.get_oauth_client(cid).await? {
+            verify_client_auth(&client, &creds)?;
+        }
     }
-
-    relay.revoke_token(creds.client_id.as_deref(), token)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-trait ApiErrorExt {
-    fn invalid_client_missing() -> ApiError;
-}
-
-impl ApiErrorExt for ApiError {
-    fn invalid_client_missing() -> ApiError {
-        ApiError::unauthorized("invalid_client", "client_id is required")
+    if let Some(tok) = params.get("token").map(String::as_str) {
+        relay.revoke_token(creds.client_id.as_deref(), tok).await?;
     }
+    Ok(StatusCode::OK)
 }

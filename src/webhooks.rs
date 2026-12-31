@@ -8,12 +8,13 @@ use bytes::{Bytes, BytesMut};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
+use sqlx::postgres::PgListener;
 use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::crypto;
 use crate::relay::Relay;
-use crate::types::{ApiError, OAuthClient, PendingDelivery};
+use crate::types::{ApiError, OAuthClient, PendingDelivery, WakeEvent};
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_CIMD_BYTES: usize = 32 * 1024;
@@ -156,7 +157,10 @@ pub fn validate_egress_url_syntax(url_str: &str, development: bool) -> Result<Ur
     }
 
     if parsed.port_or_known_default().is_none() {
-        return Err(ApiError::bad_request("invalid_url", "URL is missing a valid port"));
+        return Err(ApiError::bad_request(
+            "invalid_url",
+            "URL is missing a valid port",
+        ));
     }
 
     match parsed
@@ -196,9 +200,6 @@ pub fn validate_egress_url_syntax(url_str: &str, development: bool) -> Result<Ur
     Ok(parsed)
 }
 
-/// Validates an outbound URL against SSRF rules and resolves DNS to globally routable addresses.
-///
-/// In `development` mode, `http://127.0.0.1[:port]/...` is permitted for local testing.
 pub async fn validate_egress_url(
     url_str: &str,
     development: bool,
@@ -250,8 +251,6 @@ pub async fn validate_egress_url(
 
 type DnsCache = Arc<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>>;
 
-/// SSRF-safe DNS resolver with a short TTL cache so a single shared `reqwest::Client`
-/// can maintain warm HTTP/2 & TLS keep-alive pools without sacrificing DNS-rebinding safety.
 struct SsrfSafeResolver {
     development: bool,
     cache: DnsCache,
@@ -333,8 +332,6 @@ impl Resolve for SsrfSafeResolver {
     }
 }
 
-/// Builds a long-lived, SSRF-safe HTTP client with connection pooling, TCP_NODELAY,
-/// and cached SSRF-validated DNS resolution for native-speed webhook delivery.
 pub fn build_egress_client(development: bool) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .dns_resolver(Arc::new(SsrfSafeResolver::new(development)))
@@ -386,7 +383,6 @@ fn is_json_content_type(headers: &http::HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// Fetches and validates an OAuth Client ID Metadata Document (CIMD).
 pub async fn verify_cimd(
     client: &reqwest::Client,
     client_url: &str,
@@ -539,7 +535,6 @@ pub async fn verify_cimd(
     })
 }
 
-/// Sends a signed webhook POST using the shared warm SSRF-safe HTTP client.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_webhook(
     client: &reqwest::Client,
@@ -604,11 +599,9 @@ pub async fn send_webhook(
         }
     }
 
-    let resp = req
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| ApiError::bad_request("webhook_failed", format!("webhook request failed: {e}")))?;
+    let resp = req.body(body).send().await.map_err(|e| {
+        ApiError::bad_request("webhook_failed", format!("webhook request failed: {e}"))
+    })?;
 
     let status = resp.status().as_u16();
     let resp_bytes = read_body_limited(resp, MAX_WEBHOOK_RESP_BYTES)
@@ -618,7 +611,6 @@ pub async fn send_webhook(
     Ok((status, resp_bytes))
 }
 
-/// Performs the standard webhook ownership challenge handshake.
 pub async fn verify_challenge(
     client: &reqwest::Client,
     url: &str,
@@ -673,9 +665,10 @@ pub async fn verify_challenge(
 
 /// Builds the outbound webhook JSON envelope for a claimed delivery.
 ///
-/// - `standard` (ChatGPT native MCP Events) matches the strict `payloadSchema` (`message_id`, `room`, `sender`, `seq`).
-/// - `bearer` & `hmac-sha256` (Grok Bot / Cursor Automations / custom agents) also carry `sender_name`, `body`,
-///   and optional `reply_to` so receiving agents can read the message immediately on wake with zero extra `inbox` RTT.
+/// - `standard` (ChatGPT native MCP Events) matches strict `payloadSchema`:
+///   `{message_id, room, sender, seq}`.
+/// - `bearer` & `hmac-sha256` (Grok Bot / Cursor Automations / custom agents) include `sender_name`,
+///   `body`, optional `reply_to`, and `recent_context` (last 3 messages) for zero-extra-RTT wakes.
 pub fn build_delivery_payload(delivery: &PendingDelivery) -> Value {
     let mut data = json!({
         "message_id": delivery.message_id,
@@ -690,6 +683,9 @@ pub fn build_delivery_payload(delivery: &PendingDelivery) -> Value {
             if let Some(ref rt) = delivery.reply_to {
                 obj.insert("reply_to".to_string(), json!(rt));
             }
+            if !delivery.recent_context.is_empty() {
+                obj.insert("recent_context".to_string(), json!(delivery.recent_context));
+            }
         }
     }
     json!({
@@ -701,18 +697,61 @@ pub fn build_delivery_payload(delivery: &PendingDelivery) -> Value {
     })
 }
 
-/// Spawns the event-driven, concurrent background webhook dispatcher task.
-///
-/// Uses a bounded semaphore (`MAX_CONCURRENT_DELIVERIES`) and the shared pooled `reqwest::Client`
-/// so bursts and multi-recipient broadcasts dispatch in parallel over warm HTTP/2 connections
-/// without head-of-line blocking, and sleeps precisely until the next event or retry deadline.
+/// Spawns a Postgres `LISTEN` background task for cross-replica instant wake & revocation sync.
+pub fn spawn_pg_listener(relay: Relay) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match PgListener::connect_with(relay.pool()).await {
+                Ok(mut listener) => {
+                    if let Err(err) = listener
+                        .listen_all(["clankernet_wake", "clankernet_revoke"])
+                        .await
+                    {
+                        tracing::warn!(error = %err, "failed to subscribe to Postgres LISTEN channels");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    tracing::info!("connected Postgres LISTEN (clankernet_wake, clankernet_revoke)");
+                    loop {
+                        match listener.recv().await {
+                            Ok(notif) => match notif.channel() {
+                                "clankernet_wake" => {
+                                    relay.wake_notify().notify_one();
+                                    if let Ok(evt) =
+                                        serde_json::from_str::<WakeEvent>(notif.payload())
+                                    {
+                                        relay.publish_sse(evt);
+                                    }
+                                }
+                                "clankernet_revoke" => {
+                                    relay.apply_revocation_notification(notif.payload());
+                                }
+                                _ => {}
+                            },
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Postgres LISTEN connection dropped; reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to open Postgres LISTEN connection; retrying");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = relay.refresh_revocation_cache().await;
+        }
+    })
+}
+
+/// Spawns the stateless, multi-replica-safe (`FOR UPDATE SKIP LOCKED`) concurrent webhook dispatcher.
 pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let notify = relay.wake_notify();
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES));
 
-        // Sync operator-configured webhooks once on startup (mutations also sync directly).
-        if let Err(err) = relay.sync_operator_webhooks() {
+        if let Err(err) = relay.sync_operator_webhooks().await {
             tracing::warn!(error = %err, "failed to sync operator webhooks on startup");
         }
 
@@ -725,7 +764,7 @@ pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
                     Err(_) => return,
                 };
 
-                let delivery = match relay.claim_next_delivery() {
+                let delivery = match relay.claim_next_delivery().await {
                     Ok(Some(d)) => d,
                     Ok(None) => {
                         drop(permit);
@@ -745,18 +784,15 @@ pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
                     let _permit = permit;
                     let now = crypto::now_secs();
                     if !delivery.allowed || delivery.sub_expires <= now {
-                        if let Err(err) = relay_task.finish_delivery(&delivery, 0) {
-                            tracing::warn!(
-                                delivery_id = %delivery.id,
-                                error = %err,
-                                "failed to finalize skipped delivery"
-                            );
-                        }
+                        let _ = relay_task
+                            .finish_delivery(&delivery, 0, 0, Some("subscription_inactive"))
+                            .await;
                         return;
                     }
 
                     let payload = build_delivery_payload(&delivery);
-                    let status = match send_webhook(
+                    let started = Instant::now();
+                    let (status, err_msg) = match send_webhook(
                         relay_task.egress_client(),
                         &delivery.url,
                         &delivery.secret,
@@ -769,7 +805,7 @@ pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
                     )
                     .await
                     {
-                        Ok((code, _)) => code,
+                        Ok((code, _)) => (code, None),
                         Err(err) => {
                             tracing::warn!(
                                 delivery_id = %delivery.id,
@@ -777,27 +813,54 @@ pub fn spawn_dispatcher(relay: Relay) -> tokio::task::JoinHandle<()> {
                                 error = %err,
                                 "webhook delivery failed"
                             );
-                            0
+                            (0, Some(err.description))
                         }
                     };
+                    let latency_ms = started.elapsed().as_millis() as i64;
 
-                    if let Err(err) = relay_task.finish_delivery(&delivery, status) {
-                        tracing::error!(
-                            delivery_id = %delivery.id,
-                            status,
-                            error = %err,
-                            "failed to record webhook delivery outcome"
-                        );
+                    match relay_task
+                        .finish_delivery(&delivery, status, latency_ms, err_msg.as_deref())
+                        .await
+                    {
+                        Ok(true) => {
+                            // Delivery entered dead_letter — fire optional operator alert webhook.
+                            if let Some(alert_url) = relay_task.alert_webhook_url() {
+                                let alert_payload = json!({
+                                    "event": "clankernet.delivery.dead_letter",
+                                    "delivery_id": delivery.id,
+                                    "agent": delivery.recipient,
+                                    "room": delivery.room,
+                                    "message_id": delivery.message_id,
+                                    "attempts": delivery.attempts,
+                                    "http_status": status,
+                                    "error": err_msg,
+                                });
+                                let _ = relay_task
+                                    .egress_client()
+                                    .post(alert_url)
+                                    .json(&alert_payload)
+                                    .send()
+                                    .await;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(
+                                delivery_id = %delivery.id,
+                                status,
+                                error = %err,
+                                "failed to record webhook delivery outcome"
+                            );
+                        }
                     }
                 });
             }
 
             if dispatched_any {
-                // Yield briefly before sleeping in case another delivery became due while claiming.
                 tokio::task::yield_now().await;
             }
 
-            let sleep_duration = match relay.next_delivery_delay() {
+            let sleep_duration = match relay.next_delivery_delay().await {
                 Ok(Some(d)) => d.min(Duration::from_secs(DISPATCHER_IDLE_FALLBACK_SECS)),
                 Ok(None) => Duration::from_secs(DISPATCHER_IDLE_FALLBACK_SECS),
                 Err(_) => Duration::from_secs(2),

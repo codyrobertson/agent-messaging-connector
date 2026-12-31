@@ -1559,7 +1559,37 @@ async fn board_presence_remote_spawns_approval_gate_and_doctor() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(t1_arch["status"], "archived");
 
-    // 5. Board Doctor endpoint reports full health
+    // 5. Ephemeral live native AGY sessions (Swarms & Threads) sync cleanly
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/boards/hq/sessions",
+        Some(&agy_tok),
+        Some(json!({
+            "sessions": [{
+                "id": "conv-live-swarm-01",
+                "kind": "swarm",
+                "title": "Hail Maps Latency Fix",
+                "run_state": "running",
+                "worker_count": 4,
+                "active_workers": 3,
+                "bridged": true,
+                "attached": false,
+                "summary": "3/4 workers active",
+                "updated_at": 1798697000.0
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, snap_with_sessions) =
+        send_json(&app, Method::GET, "/api/boards/hq", Some(&cody_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snap_with_sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(snap_with_sessions["sessions"][0]["kind"], "swarm");
+
+    // 6. Board Doctor endpoint reports full health
     let (st, _, doc) = send_json(&app, Method::GET, "/api/boards/hq/doctor", Some(&cody_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(doc["ok"], true);

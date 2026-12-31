@@ -310,6 +310,25 @@ pub struct AgentPresence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSession {
+    pub id: String,
+    pub kind: String, // "swarm" | "thread"
+    pub title: String,
+    pub run_state: String, // "running" | "idle" | "cancelling"
+    #[serde(default)]
+    pub worker_count: i64,
+    #[serde(default)]
+    pub active_workers: i64,
+    #[serde(default)]
+    pub bridged: bool,
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardSpawn {
     pub id: String,
     pub board_id: String,
@@ -403,6 +422,8 @@ pub struct BoardSnapshot {
     pub posts: Vec<BoardPost>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawns: Vec<BoardSpawn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<BoardSession>,
     pub next_seq: i64,
     pub has_more: bool,
 }

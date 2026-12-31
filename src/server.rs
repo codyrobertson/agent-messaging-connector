@@ -34,8 +34,8 @@ use crate::mcp;
 use crate::oauth;
 use crate::relay::Relay;
 use crate::types::{
-    ApiError, AuthGrant, ServerConfig, ADMIN_SESSION_TTL, DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL,
-    MAX_REQUEST_BYTES,
+    ApiError, AuthGrant, BoardSession, ServerConfig, ADMIN_SESSION_TTL, DEFAULT_INVITE_TTL,
+    DEFAULT_TOKEN_TTL, MAX_REQUEST_BYTES,
 };
 use crate::ui;
 use crate::webhooks;
@@ -94,6 +94,7 @@ pub fn build_router(relay: Relay) -> Router {
         .route("/api/boards/{id}/approval", post(api_board_approval))
         .route("/api/boards/{id}/goal", post(api_board_goal))
         .route("/api/boards/{id}/presence", post(api_board_presence))
+        .route("/api/boards/{id}/sessions", post(api_board_sessions))
         .route("/api/boards/{id}/spawns", post(api_board_request_spawn))
         .route("/api/boards/{id}/doctor", get(api_board_doctor))
         .route("/api/boards/spawns/{id}/decide", post(api_board_decide_spawn))
@@ -334,6 +335,7 @@ async fn events_sse(
                     | "board.task"
                     | "board.updated"
                     | "board.presence"
+                    | "board.sessions"
                     | "board.spawn"
                     | "wake.delivered"
                     | "wake.dead_letter"
@@ -1147,6 +1149,25 @@ async fn api_board_presence(
 }
 
 #[derive(Deserialize)]
+struct BoardSessionsReq {
+    sessions: Vec<BoardSession>,
+}
+
+async fn api_board_sessions(
+    State(relay): State<Relay>,
+    headers: HeaderMap,
+    AxumPath(board_id): AxumPath<String>,
+    Json(req): Json<BoardSessionsReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (grant, _) = resolve_board_auth(&relay, &headers, Some("messages:send")).await?;
+    Ok(Json(
+        relay
+            .set_board_sessions(&grant, &board_id, req.sessions)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
 struct RequestSpawnReq {
     #[serde(default)]
     target: Option<String>,
@@ -1160,6 +1181,8 @@ struct RequestSpawnReq {
     prompt: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<String>,
 }
 
 async fn api_board_request_spawn(
@@ -1179,6 +1202,7 @@ async fn api_board_request_spawn(
             req.repo.as_deref(),
             req.prompt.as_deref(),
             req.task_id.as_deref(),
+            req.conversation_id.as_deref(),
         )
         .await?;
     Ok(Json(serde_json::to_value(sp).unwrap_or_else(|_| json!({}))))

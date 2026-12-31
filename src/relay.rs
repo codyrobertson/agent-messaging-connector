@@ -15,12 +15,12 @@ use crate::crypto::{
 use crate::migrate;
 use crate::pg;
 use crate::types::{
-    AckResult, AgentPresence, AgentRecord, ApiError, AuthGrant, ContextMessage, DeadLetterItem,
-    DeliveryStatus, InboxResult, MemberSummary, MessageItem, OAuthClient, PeerWakeHealth,
-    PendingDelivery, ReceiptResult, RoomRecord, RoomView, SendResult, SentMessageRef, ServerConfig,
-    SubscriptionResult, WakeEvent, ACCESS_TOKEN_TTL, ADMIN_SESSION_TTL, AUTH_CODE_TTL,
-    DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL, MAX_BODY_BYTES, MAX_SUBSCRIPTIONS_PER_AGENT,
-    RATE_LIMIT_MSGS_PER_MIN, REFRESH_TOKEN_TTL, SCOPES,
+    AckResult, AgentPresence, AgentRecord, ApiError, AuthGrant, BoardSession, ContextMessage,
+    DeadLetterItem, DeliveryStatus, InboxResult, MemberSummary, MessageItem, OAuthClient,
+    PeerWakeHealth, PendingDelivery, ReceiptResult, RoomRecord, RoomView, SendResult,
+    SentMessageRef, ServerConfig, SubscriptionResult, WakeEvent, ACCESS_TOKEN_TTL,
+    ADMIN_SESSION_TTL, AUTH_CODE_TTL, DEFAULT_INVITE_TTL, DEFAULT_TOKEN_TTL, MAX_BODY_BYTES,
+    MAX_SUBSCRIPTIONS_PER_AGENT, RATE_LIMIT_MSGS_PER_MIN, REFRESH_TOKEN_TTL, SCOPES,
 };
 use crate::webhooks;
 
@@ -47,6 +47,7 @@ struct RelayInner {
     revocation_epochs: RwLock<HashMap<String, i64>>,
     revoked_grants: RwLock<HashSet<String>>,
     presence: RwLock<HashMap<(String, String), AgentPresence>>,
+    sessions: RwLock<HashMap<String, (f64, Vec<BoardSession>)>>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,7 @@ impl Relay {
                 revocation_epochs: RwLock::new(HashMap::new()),
                 revoked_grants: RwLock::new(HashSet::new()),
                 presence: RwLock::new(HashMap::new()),
+                sessions: RwLock::new(HashMap::new()),
             }),
         };
 
@@ -201,6 +203,37 @@ impl Relay {
             updated_at: now,
             expires_at: now + 90.0,
         });
+    }
+
+    pub fn set_local_sessions(&self, board_id: &str, sessions: Vec<BoardSession>) {
+        if let Ok(mut guard) = self.inner.sessions.write() {
+            let now = now_secs();
+            guard.retain(|_, (exp, _)| *exp > now);
+            guard.insert(board_id.to_string(), (now + 120.0, sessions));
+        }
+    }
+
+    pub fn board_sessions(&self, board_id: &str) -> Vec<BoardSession> {
+        let now = now_secs();
+        if let Ok(guard) = self.inner.sessions.read() {
+            if let Some((exp, list)) = guard.get(board_id) {
+                if *exp > now {
+                    return list.clone();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn apply_sessions_from_event(&self, evt: &WakeEvent) {
+        if evt.kind != "board.sessions" {
+            return;
+        }
+        if let Some(raw) = evt.body.as_deref() {
+            if let Ok(list) = serde_json::from_str::<Vec<BoardSession>>(raw) {
+                self.set_local_sessions(&evt.room, list);
+            }
+        }
     }
 
     pub fn subscribe_sse(&self) -> broadcast::Receiver<WakeEvent> {

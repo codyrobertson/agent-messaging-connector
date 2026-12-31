@@ -6,8 +6,8 @@ use sqlx::Row;
 use crate::crypto::{canonical_json, fresh_token, now_secs, sha256_hex, validate_id};
 use crate::relay::Relay;
 use crate::types::{
-    AgentPresence, ApiError, AuthGrant, BoardAgentView, BoardPost, BoardPostResult, BoardSnapshot,
-    BoardSpawn, BoardSummary, BoardTask, BoardWakeBadge, WakeEvent, SCOPES,
+    AgentPresence, ApiError, AuthGrant, BoardAgentView, BoardPost, BoardPostResult, BoardSession,
+    BoardSnapshot, BoardSpawn, BoardSummary, BoardTask, BoardWakeBadge, WakeEvent, SCOPES,
 };
 
 const MAX_BOARD_POST_BYTES: usize = 16 * 1024;
@@ -607,6 +607,7 @@ impl Relay {
         .fetch_all(self.pool())
         .await?;
         let spawns: Vec<BoardSpawn> = spawn_rows.into_iter().map(row_to_spawn).collect();
+        let sessions = self.board_sessions(board);
 
         Ok(BoardSnapshot {
             board: board.to_string(),
@@ -620,6 +621,7 @@ impl Relay {
             tasks,
             posts,
             spawns,
+            sessions,
             next_seq,
             has_more,
         })
@@ -1354,6 +1356,37 @@ impl Relay {
         Ok(p)
     }
 
+    /// Ephemeral live Antigravity Swarms & Threads snapshot (zero Postgres writes; 120s TTL synced via PG NOTIFY + SSE).
+    pub async fn set_board_sessions(
+        &self,
+        grant: &AuthGrant,
+        board_id: &str,
+        sessions: Vec<BoardSession>,
+    ) -> Result<Value, ApiError> {
+        if grant.agent != "cody" && grant.agent != "antigravity" {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "only operator or Antigravity runners can publish live sessions",
+            ));
+        }
+        let board = board_id.trim();
+        let capped: Vec<BoardSession> = sessions
+            .into_iter()
+            .take(15)
+            .map(|mut s| {
+                s.title = s.title.trim().chars().take(100).collect();
+                s.summary = s.summary.trim().chars().take(140).collect();
+                s
+            })
+            .collect();
+        let count = capped.len();
+        self.set_local_sessions(board, capped.clone());
+        let body = serde_json::to_string(&capped).ok();
+        self.emit_board_event("board.sessions", board, &grant.agent, &grant.agent_name, body)
+            .await;
+        Ok(json!({ "ok": true, "board": board, "count": count }))
+    }
+
     pub async fn set_board_approval_required(
         &self,
         board_id: &str,
@@ -1390,6 +1423,7 @@ impl Relay {
         repo: Option<&str>,
         prompt: Option<&str>,
         task_ref: Option<&str>,
+        conversation_id: Option<&str>,
     ) -> Result<BoardSpawn, ApiError> {
         if !grant.scopes.iter().any(|s| s == "messages:send") {
             return Err(ApiError::forbidden(
@@ -1415,11 +1449,15 @@ impl Relay {
             _ => "auto".to_string(),
         };
         let norm_mode = match mode.map(str::trim).unwrap_or("swarm") {
-            "swarm" | "agy_app" | "agy_cli" | "agy_remote" => {
+            "swarm" | "agy_app" | "agy_cli" | "agy_remote" | "message" => {
                 mode.map(str::trim).unwrap_or("swarm").to_string()
             }
             _ => "swarm".to_string(),
         };
+        let clean_conv = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>());
         let norm_model = model
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1523,8 +1561,8 @@ impl Relay {
 
         let id = format!("spn_{}", fresh_token().chars().take(12).collect::<String>());
         sqlx::query(
-            "INSERT INTO board_spawns(id, board_id, requested_by, target, mode, model, repo, prompt, task_id, task_num, status, approved_by, created_at, updated_at) \
-             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+            "INSERT INTO board_spawns(id, board_id, requested_by, target, mode, model, repo, prompt, task_id, task_num, status, approved_by, conversation_id, created_at, updated_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
         )
         .bind(&id)
         .bind(board)
@@ -1538,6 +1576,7 @@ impl Relay {
         .bind(task_num)
         .bind(initial_status)
         .bind(&approved_by)
+        .bind(&clean_conv)
         .bind(now)
         .execute(self.pool())
         .await?;

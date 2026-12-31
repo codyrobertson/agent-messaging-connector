@@ -582,6 +582,13 @@ button, input, textarea, select {{
 .inline-act:hover {{ opacity: 1; text-decoration: underline; }}
 .inline-act.danger {{ color: var(--err); }}
 .adot.working {{ background: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }}
+.sess-row {{ padding: 5px 10px; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }}
+.sess-row:hover {{ background: var(--bg-hover); }}
+.sess-top {{ display: flex; align-items: center; gap: 6px; }}
+.sess-title {{ font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }}
+.sess-kind {{ font-family: var(--mono); font-size: 10px; color: var(--text-muted); flex-shrink: 0; }}
+.sess-kind.swarm {{ color: var(--accent); }}
+.sess-sub {{ display: flex; align-items: center; gap: 6px; margin-top: 2px; font-family: var(--mono); font-size: 10.5px; color: var(--text-muted); flex-wrap: wrap; }}
 .seg {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }}
 .seg-btn {{ height: 27px; border: 1px solid var(--border); background: var(--bg-rail); color: var(--text-dim); border-radius: 4px; font-size: 11.5px; cursor: pointer; }}
 .seg-btn.active {{ border-color: var(--accent); background: var(--accent-bg); color: var(--accent); }}
@@ -929,13 +936,19 @@ button, input, textarea, select {{
         <span>Boards</span>
         <button type="button" id="btn-new-board" class="btn icon-only" title="New board">+</button>
       </div>
-      <div id="boards-list" class="rail-scroll" style="flex:0 1 38%;"></div>
+      <div id="boards-list" class="rail-scroll" style="flex:0 1 20%;"></div>
       <div class="divider"></div>
       <div class="rail-head">
         <span>Agents</span>
         <span id="agents-count" class="mono">0</span>
       </div>
-      <div id="agents-list-left" class="rail-scroll"></div>
+      <div id="agents-list-left" class="rail-scroll" style="flex:0 1 34%;"></div>
+      <div class="divider"></div>
+      <div class="rail-head">
+        <span>AGY Live</span>
+        <span id="sessions-count" class="mono">0</span>
+      </div>
+      <div id="sessions-list-left" class="rail-scroll"></div>
     </aside>
 
     <!-- Center Thread + Composer -->
@@ -981,7 +994,10 @@ button, input, textarea, select {{
         <span>Agents</span>
         <button type="button" id="btn-connect-mobile" class="btn subtle" style="height:20px;font-size:10.5px;">Connect</button>
       </div>
-      <div id="agents-list-mobile" class="rail-scroll"></div>
+      <div id="agents-list-mobile" class="rail-scroll" style="flex:0 1 42%;"></div>
+      <div class="divider"></div>
+      <div class="rail-head"><span>AGY Live (Swarms &amp; Threads)</span><span id="sessions-count-m" class="mono">0</span></div>
+      <div id="sessions-list-mobile" class="rail-scroll"></div>
     </aside>
   </main>
 
@@ -1474,10 +1490,71 @@ button, input, textarea, select {{
     renderAgentRows($('agents-list-left'));
     renderAgentRows($('right-agents-view'));
     renderAgentRows($('agents-list-mobile'));
+    renderSessions();
     renderTasks();
     renderSpawns();
     renderFeed(stickBottom);
     renderComposerChips();
+  }}
+
+  function renderSessionRows(container, sessions) {{
+    if (!container) return;
+    container.innerHTML = '';
+    if (!sessions.length) {{
+      container.innerHTML = '<div class="empty-state" style="padding:14px 10px;">No live AGY threads synced yet.<br>Open Antigravity to stream Swarms &amp; threads here.</div>';
+      return;
+    }}
+    for (const s of sessions) {{
+      const row = document.createElement('div');
+      row.className = 'sess-row';
+      const dotCls = s.run_state === 'running' ? 'working' : (s.bridged || s.attached ? 'ok' : '');
+      const kindTag = s.kind === 'swarm' ? `swarm ${{s.active_workers}}/${{s.worker_count}}` : s.run_state;
+      row.innerHTML = `
+        <div class="sess-top">
+          <span class="adot ${{dotCls}}"></span>
+          <span class="sess-title" title="${{esc(s.title)}}">${{esc(s.title)}}</span>
+          <span class="sess-kind ${{s.kind === 'swarm' ? 'swarm' : ''}}">${{esc(kindTag)}}</span>
+        </div>
+        <div class="sess-sub">
+          <span>${{relTime(s.updated_at)}}</span>
+          ${{s.bridged ? '<span style="color:var(--ok);">bridged</span>' : ''}}
+          <button type="button" class="inline-act" data-rmsg>msg</button>
+          <button type="button" class="inline-act" data-rtask>+task</button>
+        </div>`;
+      row.querySelector('[data-rmsg]').onclick = async () => {{
+        const text = window.prompt(`Send message to ${{s.kind === 'swarm' ? 'Swarm' : 'AGY thread'}} "${{s.title}}":`);
+        if (!text || !text.trim()) return;
+        await requestRemoteSpawn({{
+          target: 'local_mac',
+          mode: 'message',
+          conversation_id: s.id,
+          prompt: text.trim(),
+        }});
+      }};
+      row.querySelector('[data-rtask]').onclick = () => addTask(`${{s.kind === 'swarm' ? '[Swarm] ' : ''}}${{s.title}}`);
+      container.appendChild(row);
+    }}
+  }}
+
+  function renderSessions() {{
+    const sessions = state.snap?.sessions || [];
+    const running = sessions.filter((s) => s.run_state === 'running').length;
+    const cntText = running > 0 ? `${{running}}/${{sessions.length}}` : String(sessions.length);
+    if ($('sessions-count')) $('sessions-count').textContent = cntText;
+    if ($('sessions-count-m')) $('sessions-count-m').textContent = cntText;
+    renderSessionRows($('sessions-list-left'), sessions);
+    renderSessionRows($('sessions-list-mobile'), sessions);
+    const rv = $('right-agents-view');
+    if (rv && sessions.length) {{
+      const head = document.createElement('div');
+      head.className = 'rail-head';
+      head.style.marginTop = '6px';
+      head.innerHTML = `<span>AGY Live</span><span class="mono">${{esc(cntText)}}</span>`;
+      rv.appendChild(head);
+      const wrap = document.createElement('div');
+      renderSessionRows(wrap, sessions);
+      rv.appendChild(wrap);
+    }}
   }}
 
   function insertMention(handle) {{
@@ -1536,7 +1613,7 @@ button, input, textarea, select {{
       state.sse = es;
       es.onopen = () => setSseState('live');
       es.onerror = () => setSseState('reconnecting');
-      for (const ev of ['board.post', 'board.task', 'board.updated', 'board.presence', 'board.spawn', 'wake.delivered', 'wake.dead_letter']) {{
+      for (const ev of ['board.post', 'board.task', 'board.updated', 'board.presence', 'board.sessions', 'board.spawn', 'wake.delivered', 'wake.dead_letter']) {{
         es.addEventListener(ev, () => scheduleRefresh());
       }}
       return;

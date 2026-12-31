@@ -722,6 +722,8 @@ pub fn spawn_pg_listener(relay: Relay) -> tokio::task::JoinHandle<()> {
                                     {
                                         if evt.kind == "board.presence" {
                                             relay.apply_presence_from_event(&evt);
+                                        } else if evt.kind == "board.sessions" {
+                                            relay.apply_sessions_from_event(&evt);
                                         }
                                         relay.publish_sse(evt);
                                     }

@@ -1368,7 +1368,7 @@ async fn universal_agent_board_end_to_end_wakes_tasks_and_dm_isolation() {
     assert!(!err);
     assert_eq!(snap["board"], "hq");
     assert_eq!(snap["wakes_paused"], true);
-    assert!(snap["tasks"].as_array().unwrap().len() >= 1);
+    assert!(!snap["tasks"].as_array().unwrap().is_empty());
     assert!(snap["posts"].as_array().unwrap().len() >= 8);
 
     dispatcher.abort();

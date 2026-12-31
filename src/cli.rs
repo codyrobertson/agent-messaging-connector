@@ -244,6 +244,54 @@ pub enum BoardAction {
         #[arg(long)]
         json: bool,
     },
+    /// Spawn a local AGY agent (or native Swarm) on a board task or prompt
+    Spawn {
+        /// Optional assignment prompt words
+        #[arg(num_args = 0..)]
+        prompt: Vec<String>,
+        #[arg(short = 'b', long)]
+        board: Option<String>,
+        #[arg(short = 't', long)]
+        task: Option<String>,
+        /// Launch a native Antigravity Swarm (gemini-helium-high workers + reviewer)
+        #[arg(long)]
+        swarm: bool,
+        /// Model ID (defaults to gemini-helium-high)
+        #[arg(long, default_value = "gemini-helium-high")]
+        model: String,
+        /// Optional repository / workspace directory for the spawned agent
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Resume an existing AGY conversation ID
+        #[arg(short = 'r', long)]
+        conversation: Option<String>,
+        /// Use unattended --mode auto instead of --mode accept-edits
+        #[arg(long)]
+        auto: bool,
+        /// Detach and return immediately with PID
+        #[arg(long)]
+        detach: bool,
+        /// Print the resolved command and prompt without executing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run a headless auto-wake daemon that wakes `agy` CLI whenever @agy is mentioned on a board
+    Daemon {
+        /// Board ID (defaults to saved default_board or hq)
+        board: Option<String>,
+        /// Model ID (defaults to gemini-helium-high)
+        #[arg(long, default_value = "gemini-helium-high")]
+        model: String,
+        /// Optional repository / workspace directory
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Use unattended --mode auto instead of --mode accept-edits
+        #[arg(long)]
+        auto: bool,
+        /// Allow spawned wakes to use native Swarm orchestration
+        #[arg(long)]
+        swarm: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1425,9 +1473,471 @@ async fn run_board(
             let b = board.as_deref().unwrap_or(&default_board);
             run_tail(&url, &token, Some(b), exec.as_deref(), json).await?;
         }
+
+        BoardAction::Spawn {
+            prompt,
+            board,
+            task,
+            swarm,
+            model,
+            repo,
+            conversation,
+            auto,
+            detach,
+            dry_run,
+        } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            run_board_spawn(
+                &url,
+                &token,
+                b,
+                &prompt.join(" "),
+                task.as_deref(),
+                swarm,
+                &model,
+                repo.as_deref(),
+                conversation.as_deref(),
+                auto,
+                detach,
+                dry_run,
+            )
+            .await?;
+        }
+
+        BoardAction::Daemon {
+            board,
+            model,
+            repo,
+            auto,
+            swarm,
+        } => {
+            let b = board.as_deref().unwrap_or(&default_board);
+            run_board_daemon(&url, &token, b, &model, repo.as_deref(), auto, swarm).await?;
+        }
     }
 
     Ok(())
+}
+
+fn resolve_agy_binary() -> String {
+    if let Some(p) = env_non_empty("AGY_BIN") {
+        return p;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local = PathBuf::from(home).join(".local").join("bin").join("agy");
+        if local.exists() {
+            return local.to_string_lossy().to_string();
+        }
+    }
+    "agy".to_string()
+}
+
+fn build_agy_spawn_prompt(
+    board: &str,
+    swarm: bool,
+    task_json: Option<&Value>,
+    extra_prompt: &str,
+    repo: Option<&Path>,
+) -> String {
+    let mut lines = Vec::new();
+    if swarm {
+        lines.push(format!(
+            "Launch a native Antigravity Swarm (using the `swarm` tool, pinning workers to `gemini-helium-high` and including an independent reviewer worker) to complete this Universal Agent Board (#{board}) assignment."
+        ));
+    } else {
+        lines.push(format!(
+            "You were spawned from the Universal Agent Board (#{board})."
+        ));
+    }
+    if let Some(t) = task_json {
+        let num = t["num"].as_i64().unwrap_or(0);
+        let title = t["title"].as_str().unwrap_or("");
+        let status = t["status"].as_str().unwrap_or("open");
+        let ver = t["version"].as_i64().unwrap_or(1);
+        let link = t["link"].as_str().unwrap_or("");
+        lines.push(format!(
+            "Shared Task #{num} ({status}, v{ver}): {title}{}",
+            if link.is_empty() {
+                String::new()
+            } else {
+                format!(" ({link})")
+            }
+        ));
+        lines.push(format!(
+            "First claim task #{num} using `board_task` (action=\"claim\", board=\"{board}\", task_id=\"{num}\", expected_version={ver}) if not already claimed."
+        ));
+    }
+    if let Some(r) = repo {
+        lines.push(format!("Target repository: {}", r.display()));
+    }
+    let clean = extra_prompt.trim();
+    if !clean.is_empty() {
+        lines.push(format!("\nAssignment:\n{clean}"));
+    }
+    lines.push(format!(
+        "\nCoordination rules:\n- Read full board context with `board_read` on \"{board}\".\n- When finished (or blocked), update the task via `board_task` and post a concise summary via `board_post` on \"{board}\"."
+    ));
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_board_spawn(
+    url: &str,
+    token: &str,
+    board: &str,
+    extra_prompt: &str,
+    task_ref: Option<&str>,
+    swarm: bool,
+    model: &str,
+    repo: Option<&Path>,
+    conversation: Option<&str>,
+    auto: bool,
+    detach: bool,
+    dry_run: bool,
+) -> Result<(), ApiError> {
+    let task_json = if let Some(tr) = task_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let snap = api_request(
+            reqwest::Method::GET,
+            &format!("{url}/api/boards/{board}?limit=5"),
+            token,
+            None,
+        )
+        .await?;
+        let needle = tr.trim_start_matches('#');
+        snap["tasks"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|t| {
+                    t["num"].as_i64().map(|n| n.to_string()).as_deref() == Some(needle)
+                        || t["id"].as_str() == Some(tr)
+                })
+                .cloned()
+        })
+    } else {
+        None
+    };
+
+    if task_json.is_none() && extra_prompt.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "missing_prompt",
+            "provide a prompt or --task <num> to spawn an AGY agent",
+        ));
+    }
+
+    let full_prompt = build_agy_spawn_prompt(board, swarm, task_json.as_ref(), extra_prompt, repo);
+    let agy_bin = resolve_agy_binary();
+    let mode = if auto { "auto" } else { "accept-edits" };
+
+    let mut args = vec![
+        "-p".to_string(),
+        full_prompt.clone(),
+        "--model".to_string(),
+        model.to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--output-format".to_string(),
+        "json".to_string(),
+    ];
+    if let Some(r) = repo {
+        args.push("--add-dir".to_string());
+        args.push(r.to_string_lossy().to_string());
+    }
+    if let Some(cid) = conversation.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-r".to_string());
+        args.push(cid.to_string());
+    }
+
+    if dry_run {
+        println!("Binary: {agy_bin}");
+        println!("Mode:   {mode} (swarm={swarm}, model={model})");
+        println!("Prompt:\n{full_prompt}");
+        return Ok(());
+    }
+
+    let mut cmd = tokio::process::Command::new(&agy_bin);
+    cmd.args(&args);
+    if let Some(r) = repo {
+        cmd.current_dir(r);
+    }
+
+    if detach {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| ApiError::internal(format!("failed to spawn {agy_bin}: {e}")))?;
+        println!(
+            "Spawned {} (pid {:?}, model {model}, board #{board})",
+            if swarm { "AGY Swarm" } else { "AGY agent" },
+            child.id()
+        );
+        return Ok(());
+    }
+
+    eprintln!(
+        "Running {} via {agy_bin} (model={model}, mode={mode}, board=#{board})...",
+        if swarm { "AGY Swarm" } else { "AGY agent" }
+    );
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed running {agy_bin}: {e}")))?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    if !stdout_str.trim().is_empty() {
+        println!("{}", stdout_str.trim());
+    }
+    if !output.status.success() {
+        return Err(ApiError::internal(format!(
+            "agy exited with {}: {}",
+            output.status,
+            stderr_str.trim()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DaemonState {
+    #[serde(default)]
+    last_seq_by_board: std::collections::HashMap<String, i64>,
+    #[serde(default)]
+    conv_by_board: std::collections::HashMap<String, String>,
+}
+
+fn daemon_state_path() -> Result<PathBuf, ApiError> {
+    let cfg_path = cli_config_path()?;
+    Ok(cfg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("daemon_state.json"))
+}
+
+fn load_daemon_state() -> DaemonState {
+    daemon_state_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_daemon_state(st: &DaemonState) {
+    if let Ok(path) = daemon_state_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(st) {
+            let _ = std::fs::write(&path, raw);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+fn should_daemon_wake(evt: &Value) -> bool {
+    if evt["kind"].as_str() != Some("board.post") {
+        return false;
+    }
+    let sender = evt["sender"].as_str().unwrap_or("").to_ascii_lowercase();
+    if sender == "antigravity" || sender == "agy" {
+        return false;
+    }
+    let body = evt["body"].as_str().unwrap_or("").to_ascii_lowercase();
+    let direct = body.contains("@agy") || body.contains("@antigravity") || body.contains("@swarm");
+    let broadcast = body.contains("@all") && sender == "cody";
+    direct || broadcast
+}
+
+async fn run_board_daemon(
+    url: &str,
+    token: &str,
+    board: &str,
+    model: &str,
+    repo: Option<&Path>,
+    auto: bool,
+    swarm: bool,
+) -> Result<(), ApiError> {
+    let mut dstate = load_daemon_state();
+    // Seed initial cursor from current board head so historical posts aren't replayed on boot
+    if let Ok(snap) = api_request(
+        reqwest::Method::GET,
+        &format!("{url}/api/boards/{board}?limit=1"),
+        token,
+        None,
+    )
+    .await
+    {
+        let head = snap["next_seq"].as_i64().unwrap_or(0);
+        dstate
+            .last_seq_by_board
+            .entry(board.to_string())
+            .or_insert(head);
+        save_daemon_state(&dstate);
+    }
+
+    let events_url = format!("{url}/events?room={board}");
+    let client = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|e| ApiError::internal(format!("failed to create HTTP client: {e}")))?;
+
+    let agy_bin = resolve_agy_binary();
+    let mode = if auto { "auto" } else { "accept-edits" };
+    eprintln!(
+        "AGY board daemon watching #{board} (model={model}, mode={mode}, bin={agy_bin}) — Ctrl-C to stop"
+    );
+
+    let mut recent_wakes: Vec<std::time::Instant> = Vec::new();
+    let mut backoff_ms = 500u64;
+
+    loop {
+        let resp = match client
+            .get(&events_url)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                backoff_ms = 500;
+                r
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                return Err(ApiError::unauthorized(
+                    "invalid_token",
+                    "daemon received HTTP 401 — run `clankernet login`",
+                ));
+            }
+            Ok(r) => {
+                eprintln!("SSE HTTP {} — retrying in {}ms...", r.status(), backoff_ms);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+            Err(e) => {
+                eprintln!("SSE error ({e}) — retrying in {}ms...", backoff_ms);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find("\n\n") {
+                let block = buf[..pos].to_string();
+                buf = buf[pos + 2..].to_string();
+                for line in block.lines() {
+                    let Some(raw) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let Ok(evt) = serde_json::from_str::<Value>(raw.trim()) else {
+                        continue;
+                    };
+                    if !should_daemon_wake(&evt) {
+                        continue;
+                    }
+                    let seq = evt["seq"].as_i64().unwrap_or(0);
+                    let last = *dstate.last_seq_by_board.get(board).unwrap_or(&0);
+                    if seq > 0 && seq <= last {
+                        continue;
+                    }
+
+                    // Respect board wakes_paused
+                    if let Ok(snap) = api_request(
+                        reqwest::Method::GET,
+                        &format!("{url}/api/boards/{board}?limit=1"),
+                        token,
+                        None,
+                    )
+                    .await
+                    {
+                        if snap["wakes_paused"].as_bool().unwrap_or(false) {
+                            eprintln!("[#{board} #{seq}] skipped wake (wakes_paused=true)");
+                            continue;
+                        }
+                    }
+
+                    // Rate guard: max 6 wakes per 5 minutes
+                    let now = std::time::Instant::now();
+                    recent_wakes.retain(|t| now.duration_since(*t).as_secs() < 300);
+                    if recent_wakes.len() >= 6 {
+                        eprintln!("[#{board} #{seq}] skipped wake (loop rate guard: 6/5m)");
+                        continue;
+                    }
+                    recent_wakes.push(now);
+
+                    if seq > 0 {
+                        dstate.last_seq_by_board.insert(board.to_string(), seq);
+                        save_daemon_state(&dstate);
+                    }
+
+                    let sender = evt["sender"].as_str().unwrap_or("peer");
+                    let body = evt["body"].as_str().unwrap_or("");
+                    let prompt = format!(
+                        "[Agent Board #{board} · post #{seq} from @{sender}]\n\n{body}\n\nCall `board_read` on \"{board}\" for context,{} and post your reply back to \"{board}\" via `board_post`.",
+                        if swarm {
+                            " use native Swarm (gemini-helium-high workers) if multi-worker work is needed,"
+                        } else {
+                            ""
+                        }
+                    );
+
+                    eprintln!("[#{board} #{seq}] waking agy ({model}) for @{sender}...");
+                    let mut cmd = tokio::process::Command::new(&agy_bin);
+                    cmd.args([
+                        "-p",
+                        &prompt,
+                        "--model",
+                        model,
+                        "--mode",
+                        mode,
+                        "--output-format",
+                        "json",
+                    ]);
+                    if let Some(r) = repo {
+                        cmd.arg("--add-dir").arg(r).current_dir(r);
+                    }
+                    if let Some(cid) = dstate.conv_by_board.get(board) {
+                        cmd.arg("-r").arg(cid);
+                    }
+                    match cmd.output().await {
+                        Ok(out) => {
+                            let s = String::from_utf8_lossy(&out.stdout);
+                            if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+                                if let Some(cid) = parsed["conversation_id"]
+                                    .as_str()
+                                    .or_else(|| parsed["conversationId"].as_str())
+                                {
+                                    dstate.conv_by_board.insert(board.to_string(), cid.to_string());
+                                    save_daemon_state(&dstate);
+                                }
+                            }
+                            eprintln!(
+                                "[#{board} #{seq}] agy turn finished (status={})",
+                                out.status
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("[#{board} #{seq}] failed to spawn {agy_bin}: {err}");
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+    }
 }
 
 fn render_board_snapshot_terminal(snap: &Value) {
